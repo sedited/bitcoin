@@ -124,6 +124,16 @@ uint32_t BlobChecksum(Bytes disk_bytes, uint32_t partition, uint64_t file_number
     return Crc(PageSeed(partition, ~uint64_t{0}, file_number), disk_bytes);
 }
 
+uint32_t IndexChecksum(Bytes index, uint32_t partition, uint64_t file_number) noexcept
+{
+    return Crc(PageSeed(partition, ~uint64_t{1}, file_number), index);
+}
+
+uint32_t FilterChecksum(Bytes filter, uint32_t partition, uint64_t file_number) noexcept
+{
+    return Crc(PageSeed(partition, ~uint64_t{2}, file_number), filter);
+}
+
 bool OpenPage(std::span<std::byte> page, uint32_t partition, uint64_t page_number, uint64_t file_number, const Obfuscation& obfuscation) noexcept
 {
     if (page.size() < PAGE_HEADER_SIZE) return false;

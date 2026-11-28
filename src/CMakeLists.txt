@@ -198,6 +198,8 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   coinsdb/files_memory.cpp
   coinsdb/files_node.cpp
   coinsdb/format.cpp
+  coinsdb/set.cpp
+  coinsdb/table.cpp
   consensus/tx_verify.cpp
   dbwrapper.cpp
   deploymentstatus.cpp

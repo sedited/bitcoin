@@ -26,6 +26,8 @@ add_library(bitcoinkernel
   ../coinsdb/files_memory.cpp
   ../coinsdb/files_node.cpp
   ../coinsdb/format.cpp
+  ../coinsdb/set.cpp
+  ../coinsdb/table.cpp
   ../compressor.cpp
   ../consensus/merkle.cpp
   ../consensus/tx_check.cpp

@@ -122,6 +122,9 @@ struct Record {
 uint32_t PageSeed(uint32_t partition, uint64_t page_number, uint64_t file_number) noexcept;
 //! The checksum of a blob's bytes as they lie on disk.
 uint32_t BlobChecksum(Bytes disk_bytes, uint32_t partition, uint64_t file_number) noexcept;
+//! The checksums of a section's page index and of its filter, which lie in the file as they are in memory.
+uint32_t IndexChecksum(Bytes index, uint32_t partition, uint64_t file_number) noexcept;
+uint32_t FilterChecksum(Bytes filter, uint32_t partition, uint64_t file_number) noexcept;
 //! Check a page as read from disk and undo its obfuscation in place. False if the checksum fails.
 bool OpenPage(std::span<std::byte> page, uint32_t partition, uint64_t page_number, uint64_t file_number, const Obfuscation& obfuscation) noexcept;
 
