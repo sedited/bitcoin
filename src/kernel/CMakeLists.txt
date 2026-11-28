@@ -23,6 +23,8 @@ add_library(bitcoinkernel
   ../chain.cpp
   ../coins.cpp
   ../coinsstore.cpp
+  ../coinsdb/files_memory.cpp
+  ../coinsdb/files_node.cpp
   ../coinsdb/format.cpp
   ../compressor.cpp
   ../consensus/merkle.cpp
