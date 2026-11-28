@@ -841,6 +841,9 @@ void EnvWindowsTestHelper::SetReadOnlyMMapLimit(int limit) {
   g_mmap_limit = limit;
 }
 
+// A read-only file holds a handle, of which there is no such limit.
+void SetReadOnlyFileLimit(int /*limit*/) {}
+
 Env* Env::Default() {
   static WindowsDefaultEnv env_container;
   return env_container.env();

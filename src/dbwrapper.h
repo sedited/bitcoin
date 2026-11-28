@@ -64,6 +64,11 @@ struct DBParams {
     size_t max_file_size = DBWRAPPER_MAX_FILE_SIZE;
 };
 
+/** Set how many table files the databases of this process keep open between
+ *  them, each on a file descriptor. A table beyond that number is opened for
+ *  every read. Takes effect only before the first database is opened. */
+void SetDBOpenTableFileLimit(int limit);
+
 class dbwrapper_error : public std::runtime_error
 {
 public:

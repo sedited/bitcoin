@@ -382,6 +382,12 @@ class LEVELDB_EXPORT EnvWrapper : public Env {
   Env* target_;
 };
 
+// Set how many read-only files the default Env keeps open, each on a file
+// descriptor. A file beyond that number is opened for every read. Without a
+// call the limit is a fifth of the descriptors the process may have. Takes
+// effect only before the default Env is first used.
+LEVELDB_EXPORT void SetReadOnlyFileLimit(int limit);
+
 }  // namespace leveldb
 
 // Redefine DeleteFile if necessary.

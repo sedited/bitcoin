@@ -188,6 +188,9 @@ static constexpr bool DEFAULT_STOPAFTERBLOCKIMPORT{false};
 #endif
 
 static constexpr int MIN_CORE_FDS = MIN_LEVELDB_FDS + NUM_FDS_MESSAGE_CAPTURE;
+//! File descriptors asked of the system beyond the node's other needs, for the
+//! table files the databases keep open (max_open_files of four databases).
+static constexpr int WANTED_DB_TABLE_FDS = 4000;
 
 /**
  * The PID file facilities.
@@ -1155,7 +1158,7 @@ bool AppInitParameterInteraction(const ArgsManager& args)
                            static_cast<int>(ipc_fds);
 
     // Try raising the FD limit to what the user wants (available_fds may be smaller than the requested amount if this fails)
-    available_fds = RaiseFileDescriptorLimit(static_cast<int>(total_fds));
+    available_fds = RaiseFileDescriptorLimit(static_cast<int>(std::min<int64_t>(total_fds + WANTED_DB_TABLE_FDS, std::numeric_limits<int>::max())));
     // If we are using select instead of poll, our actual limit may be even smaller
 #ifndef USE_POLL
     available_fds = std::min(FD_SETSIZE, available_fds);
@@ -1179,6 +1182,13 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 
     if (num_p2p_max_connections < user_p2p_max_connections)
         InitWarning(strprintf(_("Reducing -maxconnections from %d to %d, because of system limitations."), user_p2p_max_connections, num_p2p_max_connections));
+
+    // A database reads its table files with pread() and an open table holds a
+    // file descriptor. The tables get what the minimum above and the connections
+    // leave, so that with select() they too stay below FD_SETSIZE.
+    const int db_table_fds{std::max(0, available_fds - min_required_fds - num_p2p_max_connections - static_cast<int>(max_private))};
+    SetDBOpenTableFileLimit(db_table_fds);
+    LogInfo("The databases keep at most %d table files open", db_table_fds);
 
     // ********************************************************* Step 3: parameter-to-internal-flags
     if (auto result{init::SetLoggingCategories(args)}; !result) return InitError(util::ErrorString(result));
