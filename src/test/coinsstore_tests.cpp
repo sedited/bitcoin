@@ -6,6 +6,7 @@
 #include <coinsstore.h>
 #include <dbwrapper.h>
 #include <kernel/coinstats.h>
+#include <memusage.h>
 #include <node/blockstorage.h>
 #include <primitives/block.h>
 #include <script/script.h>
@@ -1491,10 +1492,11 @@ BOOST_AUTO_TEST_CASE(spent_entries_lie_in_spent_cells)
     BOOST_CHECK(!store.HaveCoin(x) && !store.HaveCoin(y) && !store.HaveCoin(z));
     store.SanityCheck();
 
-    // Block 3 makes x again: back in a cell, with the erase owed under the coin.
+    // Block 3 makes x again: back in a cell, with the erase owed under the coin and the coin's height, which
+    // is not the entry's, noted beside it.
     BOOST_CHECK_EQUAL(Create(store, 3, x, coin_at(3), false), 0U);
     store.SetBestBlock(uint256{3}, 3);
-    BOOST_CHECK_EQUAL(store.DynamicMemoryUsage(), one_spent - sizeof(StoredCoin));
+    BOOST_CHECK_EQUAL(store.DynamicMemoryUsage(), one_spent - sizeof(StoredCoin) + memusage::IncrementalDynamicUsage(std::map<COutPoint, uint32_t>{}));
     BOOST_CHECK(store.HaveCoin(x));
     store.SanityCheck();
 
@@ -1997,6 +1999,80 @@ BOOST_AUTO_TEST_CASE(restore_over_an_owed_erase_keeps_it_owed)
     store.SanityCheck();
 }
 
+//! An entry's height is its coin's as a rule. Where the entry is filed under another, the height the coin was
+//! made at is noted beside it and is the coin's wherever the coin is handed out or written, until the entry is
+//! filed under it again: a coin the database holds that a disconnect puts back, and a coin made over an erase
+//! the database is owed.
+BOOST_AUTO_TEST_CASE(coin_made_at_another_height_than_its_entry_is_filed_under)
+{
+    CCoinsViewDB db{MemoryDb("store"), {}};
+    CoinsStore store{&db, 4, true};
+    const auto coin{[](int h, bool coinbase) { return Coin{CTxOut{CAmount{h}, CScript() << OP_TRUE}, h, coinbase}; }};
+    const auto is_coin{[](const std::optional<Coin>& have, uint32_t height, bool coinbase) {
+        return have && have->nHeight == height && have->fCoinBase == coinbase;
+    }};
+    const COutPoint kept{Txid::FromUint256(uint256{40}), 0}, spent{Txid::FromUint256(uint256{41}), 0}, again{Txid::FromUint256(uint256{42}), 0};
+    store.SetBestBlock(uint256{2}, 2);
+    store.AddCoin(kept, coin(2, true), false);
+    store.AddCoin(spent, coin(2, false), false);
+    store.SetBestBlock(uint256{3}, 3);
+    store.AddCoin(again, coin(3, false), false);
+    store.Sync(); // the database is at block 3, with all three
+    const size_t settled_usage{store.DynamicMemoryUsage()};
+
+    // Block 4 spends two of them and is disconnected: the coins made at 2, which the database holds, are put
+    // back through a child cache as changes of the fork height.
+    BOOST_REQUIRE_EQUAL(Spend(store, 4, kept), 0U);
+    BOOST_REQUIRE_EQUAL(Spend(store, 4, spent), 0U);
+    store.SetBestBlock(uint256{4}, 4);
+    store.SetChangeHeight(3);
+    {
+        CCoinsViewCache child{&store};
+        child.AddCoin(kept, coin(2, true), /*possible_overwrite=*/true);
+        child.AddCoin(spent, coin(2, false), /*possible_overwrite=*/true);
+        child.SetBestBlock(uint256{3});
+        child.Flush();
+    }
+    store.SetTierHeight(3);
+    BOOST_CHECK_EQUAL(*OldestDirty(store), 3);
+    BOOST_CHECK(is_coin(store.PeekCoin(kept), 2, true));
+    BOOST_CHECK(is_coin(store.PeekCoin(spent), 2, false));
+    BOOST_CHECK_GT(store.DynamicMemoryUsage(), settled_usage);
+    store.SanityCheck();
+    // Spent again, the coin handed out is the one made at 2.
+    Coin moved;
+    BOOST_REQUIRE(store.SpendCoin(spent, &moved));
+    BOOST_CHECK(is_coin(moved, 2, false));
+    store.SanityCheck();
+    // Written, the coin has its own height in the database and in the entry, clean and filed under it.
+    store.Sync();
+    BOOST_CHECK(is_coin(db.PeekCoin(kept), 2, true));
+    BOOST_CHECK(!db.HaveCoin(spent));
+    BOOST_CHECK(is_coin(store.PeekCoin(kept), 2, true));
+    store.SanityCheck();
+    const size_t clean_usage{store.DynamicMemoryUsage()};
+
+    // Block 5 spends the third coin and block 6 makes its outpoint again, in a coinbase: the entry stays filed
+    // under the erase the database is owed.
+    BOOST_REQUIRE_EQUAL(Spend(store, 5, again), 0U);
+    store.SetBestBlock(uint256{5}, 5);
+    BOOST_REQUIRE_EQUAL(Create(store, 6, again, coin(6, true), false), 0U);
+    store.SetBestBlock(uint256{6}, 6);
+    BOOST_CHECK_EQUAL(*OldestDirty(store), 5);
+    BOOST_CHECK(is_coin(store.PeekCoin(again), 6, true));
+    store.SanityCheck();
+    // A run bounded below the coin writes the erase and leaves the coin, filed under its own height from then on.
+    BOOST_REQUIRE_EQUAL(WriteOut(store, /*bound_height=*/5, /*head_height=*/6, uint256{6})->settled_height, 5);
+    BOOST_CHECK(!db.HaveCoin(again));
+    BOOST_CHECK_EQUAL(*OldestDirty(store), 6);
+    BOOST_CHECK(is_coin(store.PeekCoin(again), 6, true));
+    store.SanityCheck();
+    store.Sync();
+    BOOST_CHECK(is_coin(db.PeekCoin(again), 6, true));
+    BOOST_CHECK_EQUAL(store.DynamicMemoryUsage(), clean_usage);
+    store.SanityCheck();
+}
+
 //! A base that counts its reads.
 class ReadCountingBase final : public CCoinsViewBacked
 {
@@ -2421,21 +2497,20 @@ BOOST_AUTO_TEST_CASE(stored_coin_round_trip)
             const Coin coin{make_coin(size, 50 * COIN + static_cast<CAmount>(size), (1u << 31) - 1 - static_cast<uint32_t>(size), coinbase)};
             StoredCoin stored;
             stored = coin;
-            BOOST_CHECK(same(stored.ToCoin(), coin));
+            BOOST_CHECK(same(stored.ToCoin(coin.nHeight), coin));
             BOOST_CHECK(!stored.IsSpent());
-            BOOST_CHECK_EQUAL(stored.nHeight, coin.nHeight);
             BOOST_CHECK_EQUAL(stored.fCoinBase, coin.fCoinBase);
             BOOST_CHECK_EQUAL(stored.DynamicMemoryUsage() == 0, size <= StoredCoin::INLINE);
             // Assignments over a coin with a script of the other kind, inline over heap and heap over inline.
             StoredCoin other;
             other = make_coin(size <= StoredCoin::INLINE ? 100 : 10, 1, 1, false);
             other = coin;
-            BOOST_CHECK(same(other.ToCoin(), coin));
+            BOOST_CHECK(same(other.ToCoin(coin.nHeight), coin));
             other = make_coin(size <= StoredCoin::INLINE ? 100 : 10, 2, 2, true);
-            BOOST_CHECK(same(other.ToCoin(), make_coin(size <= StoredCoin::INLINE ? 100 : 10, 2, 2, true)));
+            BOOST_CHECK(same(other.ToCoin(2), make_coin(size <= StoredCoin::INLINE ? 100 : 10, 2, 2, true)));
             other.Clear();
             BOOST_CHECK(other.IsSpent());
-            BOOST_CHECK(same(other.ToCoin(), Coin{}));
+            BOOST_CHECK(same(other.ToCoin(0), Coin{}));
             BOOST_CHECK_EQUAL(other.DynamicMemoryUsage(), 0U);
         }
     }
@@ -2443,7 +2518,7 @@ BOOST_AUTO_TEST_CASE(stored_coin_round_trip)
     BOOST_CHECK(StoredCoin{}.IsSpent());
     StoredCoin spent;
     spent = Coin{};
-    BOOST_CHECK(same(spent.ToCoin(), Coin{}));
+    BOOST_CHECK(same(spent.ToCoin(0), Coin{}));
     // Every standard output script is inline: P2WPKH, P2SH, P2PKH, P2WSH, P2TR and P2PK with a compressed key.
     const std::vector<unsigned char> hash20(20, 0x5a), hash32(32, 0xa5);
     std::vector<unsigned char> key33(33, 0x7e);
@@ -2455,7 +2530,7 @@ BOOST_AUTO_TEST_CASE(stored_coin_round_trip)
         StoredCoin stored;
         stored = coin;
         BOOST_CHECK_EQUAL(stored.DynamicMemoryUsage(), 0U);
-        BOOST_CHECK(same(stored.ToCoin(), coin));
+        BOOST_CHECK(same(stored.ToCoin(coin.nHeight), coin));
     }
 }
 
@@ -2488,7 +2563,7 @@ BOOST_AUTO_TEST_CASE(stored_coin_kinds_round_trip)
             const Coin coin{CTxOut{amount, script}, 123456, /*fCoinBaseIn=*/true};
             StoredCoin stored;
             stored = coin;
-            BOOST_CHECK(same(stored.ToCoin(), coin));
+            BOOST_CHECK(same(stored.ToCoin(coin.nHeight), coin));
             BOOST_CHECK_EQUAL(stored.DynamicMemoryUsage() == 0, kept_inline);
             BOOST_CHECK_EQUAL(stored.Amount(), amount);
         }

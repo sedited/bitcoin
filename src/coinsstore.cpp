@@ -149,13 +149,41 @@ void CoinsStore::Resized(Shard& shard) const
     shard.buckets = buckets;
 }
 
+//! What a height noted apart costs (Shard::made_heights), as DynamicMemoryUsage() counts it.
+static size_t ApartBytes()
+{
+    return memusage::IncrementalDynamicUsage(std::map<COutPoint, uint32_t>{});
+}
+
 int64_t CoinsStore::DirtyBytes(const Entry& entry)
 {
     // The node and the coin's script, as DynamicMemoryUsage() counts them: what the tier's usage falls by
     // when the entry is written out and then evicted (or, for a spent one, erased). A spent cell is counted
-    // as a cell less what it saves (ShrinkDetached()).
+    // as a cell less what it saves (ShrinkDetached()), and a height noted apart goes when its entry lands.
     if (entry.spent_cell) return NODE_BYTES - static_cast<int64_t>(Map::SPENT_SAVING);
-    return NODE_BYTES + static_cast<int64_t>(entry.coin.DynamicMemoryUsage());
+    return NODE_BYTES + static_cast<int64_t>(entry.coin.DynamicMemoryUsage() + (entry.apart ? ApartBytes() : 0));
+}
+
+void CoinsStore::NoteApart(Shard& shard, Node& node, int made) const
+{
+    AssertLockHeld(shard.mutex);
+    Entry& entry{node.second};
+    Assume(entry.detached != 0 && !entry.apart);
+    if (SpentEntry(entry) || made == static_cast<int>(entry.height)) return;
+    shard.made_heights.emplace(node.first, static_cast<uint32_t>(made));
+    AddUsage(shard, ApartBytes());
+    entry.apart = 1;
+}
+
+void CoinsStore::DropApart(Shard& shard, Node& node) const
+{
+    AssertLockHeld(shard.mutex);
+    Entry& entry{node.second};
+    if (!entry.apart) return;
+    Assume(entry.detached != 0);
+    shard.made_heights.erase(node.first);
+    SubUsage(shard, ApartBytes());
+    entry.apart = 0;
 }
 
 void CoinsStore::Detach(Shard& shard, Node& node) const
@@ -193,6 +221,7 @@ void CoinsStore::EraseDetached(Shard& shard, Map::iterator it) const
     Assume(it->second.detached != 0);
     // A run holds a pointer to every entry it collected until their chunk settles.
     Assert(!it->second.collected);
+    DropApart(shard, *it);
     // Resized() takes a whole cell off; a spent cell was counted as less.
     if (it->second.spent_cell) AddUsage(shard, Map::SPENT_SAVING);
     shard.map.erase(it);
@@ -232,11 +261,11 @@ void CoinsStore::EraseEntry(Shard& shard, Map::iterator it) const
 // ---------------------------------------------------------------------------------------------------------
 // Lookups
 
-std::optional<Coin> CoinsStore::SeenCoin(Entry& entry)
+std::optional<Coin> CoinsStore::SeenCoin(const Shard& shard, Node& node)
 {
-    if (SpentEntry(entry)) return std::nullopt;
-    Reference(entry);
-    return entry.coin;
+    if (SpentEntry(node.second)) return std::nullopt;
+    Reference(node.second);
+    return CoinOf(shard, node);
 }
 
 std::optional<Coin> CoinsStore::GetCoin(const COutPoint& outpoint) const
@@ -246,7 +275,7 @@ std::optional<Coin> CoinsStore::GetCoin(const COutPoint& outpoint) const
         uint64_t settles;
         {
             LOCK(shard.mutex);
-            if (auto it{shard.map.find(outpoint)}; it != shard.map.end()) return SeenCoin(it->second);
+            if (auto it{shard.map.find(outpoint)}; it != shard.map.end()) return SeenCoin(shard, *it);
             settles = shard.settles;
         }
         // A miss: read the base with the shard unlocked, then re-take the shard and insert unless another
@@ -257,12 +286,12 @@ std::optional<Coin> CoinsStore::GetCoin(const COutPoint& outpoint) const
         // erase and dropped from the tier since the miss, with the base read before the erase. Look again.
         if (shard.settles != settles) continue;
         auto it{shard.map.find(outpoint)};
-        if (it != shard.map.end()) return SeenCoin(it->second);
+        if (it != shard.map.end()) return SeenCoin(shard, *it);
         if (!coin) return std::nullopt;
         Assert(!coin->IsSpent());
         it = shard.map.try_emplace(outpoint).first;
         Resized(shard);
-        Refile(shard, it, /*inserted=*/true, [&](StoredCoin& stored) {
+        Refile(shard, it, /*inserted=*/true, static_cast<int>(coin->nHeight), [&](StoredCoin& stored) {
             stored = *coin;
             return std::pair{Event::BaseCopy, static_cast<int>(coin->nHeight)};
         });
@@ -275,7 +304,7 @@ std::optional<Coin> CoinsStore::PeekCoin(const COutPoint& outpoint) const
     Shard& shard{ShardFor(outpoint)};
     {
         LOCK(shard.mutex);
-        if (auto it{shard.map.find(outpoint)}; it != shard.map.end()) return SeenCoin(it->second);
+        if (auto it{shard.map.find(outpoint)}; it != shard.map.end()) return SeenCoin(shard, *it);
     }
     return base->PeekCoin(outpoint);
 }
@@ -338,18 +367,21 @@ void CoinsStore::KeepWritten(std::vector<CoinWrite> restored)
 // Changes
 
 template <typename Assign>
-void CoinsStore::Refile(Shard& shard, Map::iterator it, bool inserted, Assign assign) const
+void CoinsStore::Refile(Shard& shard, Map::iterator it, bool inserted, int made, Assign assign) const
 {
     AssertLockHeld(shard.mutex);
     const State from{StateOf(it->second)};
     if (!inserted) {
         Detach(shard, *it);
         SubUsage(shard, CoinUsage(it->second));
+        DropApart(shard, *it);
         it = GrowDetached(shard, it);
     }
     Entry& entry{it->second};
     const auto [event, height]{assign(entry.coin)};
     Transit(entry, from, event, height);
+    // The entry's height is its coin's as a rule, and the coin's is noted where it is not.
+    NoteApart(shard, *it, made);
     // As the entry holds the coin: a script a Coin keeps inline may be on the heap here, and the reverse.
     AddUsage(shard, entry.coin.DynamicMemoryUsage());
     Attach(shard, *it);
@@ -379,7 +411,7 @@ void CoinsStore::AddCoin(const COutPoint& outpoint, Coin&& coin, bool possible_o
     // stays owed, as under a create (CreateLocked()).
     const int tag{TagFor(coin)};
     const bool owes{!inserted && OwesErase(it->second, tag)};
-    Refile(shard, it, inserted, [&](StoredCoin& stored) {
+    Refile(shard, it, inserted, static_cast<int>(coin.nHeight), [&](StoredCoin& stored) {
         stored = std::move(coin);
         return std::pair{owes ? Event::CoinOverErase : fresh ? Event::ConfirmedNew : Event::ConfirmedWrite, tag};
     });
@@ -394,18 +426,23 @@ void CoinsStore::EmplaceCoinInternalDANGER(const COutPoint& outpoint, Coin&& coi
     auto [it, inserted]{shard.map.try_emplace(outpoint)};
     if (!inserted) return;
     Resized(shard);
-    Refile(shard, it, inserted, [&](StoredCoin& stored) {
+    // A coin is filed under the height it was made at, as every coin the database holds is when it comes in
+    // (GetCoin()): the tier has no block the coins came with, and one height for them all would have each
+    // noted apart. Their heights mean nothing to a run, so every run until a final one is final.
+    const int made{static_cast<int>(coin.nHeight)};
+    m_fell_below_written = true;
+    Refile(shard, it, inserted, made, [&](StoredCoin& stored) {
         stored = std::move(coin);
-        return std::pair{stored.IsSpent() ? Event::ConfirmedSpend : Event::ConfirmedWrite, m_change_height};
+        return stored.IsSpent() ? std::pair{Event::ConfirmedSpend, m_change_height} : std::pair{Event::ConfirmedWrite, made};
     });
 }
 
-//! Whether `coin` is the one a block validated its spend against. Two coins of an outpoint are told
-//! apart by where they were made: the outputs of a transaction made twice are the same.
-template <typename AnyCoin>
-static bool IsCoin(const AnyCoin& coin, const Coin& known)
+//! Whether the coin made at `height`, in a coinbase or not, is the one a block validated its spend against.
+//! Two coins of an outpoint are told apart by where they were made: the outputs of a transaction made twice
+//! are the same.
+static bool IsCoin(uint32_t height, bool coinbase, const Coin& known)
 {
-    return coin.nHeight == known.nHeight && coin.fCoinBase == known.fCoinBase;
+    return height == known.nHeight && coinbase == known.fCoinBase;
 }
 
 void CoinsStore::SpendEntryAt(Shard& shard, Map::iterator it, int height, Coin* moveto)
@@ -415,7 +452,8 @@ void CoinsStore::SpendEntryAt(Shard& shard, Map::iterator it, int height, Coin* 
     const State from{StateOf(entry)};
     Detach(shard, *it);
     SubUsage(shard, CoinUsage(entry));
-    if (moveto) *moveto = entry.spent_cell ? Coin{} : entry.coin.ToCoin();
+    if (moveto) *moveto = entry.spent_cell ? Coin{} : CoinOf(shard, *it);
+    DropApart(shard, *it);
     if (entry.fresh) {
         // Never written: the database has nothing to erase.
         EraseDetached(shard, it);
@@ -447,9 +485,9 @@ void CoinsStore::CreateLocked(Shard& shard, const COutPoint& outpoint, uint64_t 
     // the height it was made at, so that no run bounded between the two settles the database without it.
     const int made{static_cast<int>(coin.nHeight)};
     const int filed{made < height && made > m_written_height ? made : height};
-    Refile(shard, it, inserted, [&](StoredCoin& stored) {
+    Refile(shard, it, inserted, made, [&](StoredCoin& stored) {
         if (script) {
-            stored.AssignOutput(coin.out.nValue, coin.nHeight, coin.fCoinBase, *script);
+            stored.AssignOutput(coin.out.nValue, coin.fCoinBase, *script);
         } else {
             stored = std::move(coin);
         }
@@ -480,7 +518,7 @@ uint32_t CoinsStore::ApplyConfirmed(std::vector<Change>&& changes, int height, C
                 const auto it{shard.map.find(outpoint, hashes[i])};
                 if (it == shard.map.end()) {
                     misses.push_back(&change);
-                } else if (SpentEntry(it->second) || (change.known_coin && !IsCoin(it->second.coin, *change.coin))) {
+                } else if (SpentEntry(it->second) || (change.known_coin && !IsCoin(MadeHeight(shard, *it), it->second.coin.fCoinBase, *change.coin))) {
                     conflict(change.outpoint);
                 } else {
                     SpendEntryAt(shard, it, height);
@@ -493,7 +531,7 @@ uint32_t CoinsStore::ApplyConfirmed(std::vector<Change>&& changes, int height, C
                 conflict(change.outpoint);
                 continue;
             }
-            if (over && report) report->overwritten.emplace_back(change.outpoint, old->second.coin.ToCoin());
+            if (over && report) report->overwritten.emplace_back(change.outpoint, CoinOf(shard, *old));
             if (old == shard.map.end() && change.possible_overwrite && report) report->unread.push_back(change.outpoint);
             CreateLocked(shard, outpoint, hashes[i], std::move(*change.coin), change.script, change.possible_overwrite, height);
         }
@@ -502,7 +540,7 @@ uint32_t CoinsStore::ApplyConfirmed(std::vector<Change>&& changes, int height, C
     for (const Change* change : misses) {
         const Coin* const given{base_coin ? base_coin(*change->outpoint) : nullptr};
         const std::optional<Coin> coin{given ? std::optional<Coin>{*given} : CoinsStore::GetCoin(*change->outpoint)};
-        if (!coin || (change->known_coin && !IsCoin(*coin, *change->coin))) {
+        if (!coin || (change->known_coin && !IsCoin(coin->nHeight, coin->fCoinBase, *change->coin))) {
             conflict(change->outpoint);
             continue;
         }
@@ -513,7 +551,7 @@ uint32_t CoinsStore::ApplyConfirmed(std::vector<Change>&& changes, int height, C
         auto [it, inserted]{shard.map.try_emplace(*change->outpoint)};
         if (inserted) {
             Resized(shard);
-            Refile(shard, it, inserted, [&](StoredCoin& stored) {
+            Refile(shard, it, inserted, static_cast<int>(coin->nHeight), [&](StoredCoin& stored) {
                 stored = *coin;
                 return std::pair{Event::BaseCopy, static_cast<int>(coin->nHeight)};
             });
@@ -554,7 +592,7 @@ void CoinsStore::Uncache(const COutPoint& outpoint)
     auto it{shard.map.find(outpoint)};
     if (it == shard.map.end() || it->second.dirty) return;
     const StoredCoin& coin{it->second.coin};
-    TraceUncache(outpoint, coin.nHeight, coin.Amount(), coin.fCoinBase);
+    TraceUncache(outpoint, MadeHeight(shard, *it), coin.Amount(), coin.fCoinBase);
     EraseEntry(shard, it);
 }
 
@@ -585,7 +623,7 @@ void CoinsStore::BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block_h
         // Over an erase the database is still owed the erase stays owed (AddCoin()).
         const int tag{TagFor(it->second.coin)};
         const bool owes{!inserted && OwesErase(ours->second, tag)};
-        Refile(shard, ours, inserted, [&](StoredCoin& stored) {
+        Refile(shard, ours, inserted, static_cast<int>(it->second.coin.nHeight), [&](StoredCoin& stored) {
             stored = cursor.WillErase(*it) ? std::move(it->second.coin) : it->second.coin;
             // Not made fresh over an entry: it may be in the database already (see CCoinsViewCache::BatchWrite).
             const Event event{owes ? Event::CoinOverErase : !inserted ? Event::BatchOverwrite : it->second.IsFresh() ? Event::ConfirmedNew : Event::ConfirmedWrite};
@@ -846,8 +884,8 @@ void CoinsStore::CollectChunk(Shard& shard, WriteOutRun& run, uint64_t limit, ui
             run.oldest_left = std::min<int>(run.oldest_left, oldest_left);
             return;
         }
-        // An entry that owes an erase holds a coin (never a spent cell); only it has a height to read.
-        if (const int created{entry.owed ? static_cast<int>(entry.coin.nHeight) : 0}; entry.owed && !run.final && created > run.bound_height) {
+        // An entry that owes an erase holds a coin (never a spent cell); only its coin's height is asked for.
+        if (const int created{entry.owed ? static_cast<int>(MadeHeight(shard, *node)) : 0}; entry.owed && !run.final && created > run.bound_height) {
             // The coin is not the run's to write, the erase under it is: left behind, it would be missing
             // from a database whose marker closes at the run's head. Written, the entry owes nothing but
             // its coin, at the coin's height, for a later run.
@@ -856,11 +894,12 @@ void CoinsStore::CollectChunk(Shard& shard, WriteOutRun& run, uint64_t limit, ui
             ++run.count;
             Detach(shard, *node);
             Transit(entry, Event::RunWritesOwed, created);
+            DropApart(shard, *node);
             Attach(shard, *node);
             run.oldest_left = std::min<int>(run.oldest_left, created);
             continue;
         }
-        writes.push_back({node->first, SpentEntry(entry) ? std::nullopt : std::make_optional(entry.coin.ToCoin())});
+        writes.push_back({node->first, SpentEntry(entry) ? std::nullopt : std::make_optional(CoinOf(shard, *node))});
         nodes.push_back(node);
         size += BatchBytes(writes.back());
         ++run.count;
@@ -885,6 +924,12 @@ void CoinsStore::SettleNode(Shard& shard, Node& node) const
         // The erase is in the database; the entry has nothing left to say.
         EraseEntry(shard, shard.map.find(node.first));
         return;
+    }
+    // A clean entry is filed under its coin's height, as a copy of the database's coin is (GetCoin()).
+    if (entry.apart) {
+        const int made{static_cast<int>(MadeHeight(shard, node))};
+        DropApart(shard, node);
+        Enter(entry, StateOf(entry), made);
     }
     Attach(shard, node);
 }
@@ -1026,13 +1071,16 @@ uint64_t CoinsStore::WipeShard(Shard& shard, WipeWorker& worker)
     }};
     for (auto it{shard.map.begin()}; it != shard.map.end();) {
         Entry& entry{it->second};
-        if (entry.dirty) add({it->first, SpentEntry(entry) ? std::nullopt : std::make_optional(entry.coin.ToCoin())});
+        if (entry.dirty) add({it->first, SpentEntry(entry) ? std::nullopt : std::make_optional(CoinOf(shard, *it))});
         // As EraseEntry().
         SubUsage(shard, CoinUsage(entry));
         // Resized() below takes a whole cell off for each entry; a spent cell was counted as less.
         if (entry.spent_cell) AddUsage(shard, Map::SPENT_SAVING);
         it = shard.map.erase(it);
     }
+    // The heights noted apart go with the entries.
+    SubUsage(shard, memusage::DynamicUsage(shard.made_heights));
+    shard.made_heights.clear();
     // The map hands its entries out in the order of their hashes, and no batch ends during the walk for
     // that reason: what the walk has passed at any point is spread over the shard's whole range of keys,
     // and so is the rest, and two batches with a part each would cover the same range.
@@ -1231,6 +1279,7 @@ void CoinsStore::SanityCheck() const
         size_t usage{0};
         size_t dirty{0};
         size_t spent_cells{0};
+        size_t apart{0};
         std::vector<int64_t> by_span(shard.dirty_spans.size());
         for (const auto& [outpoint, entry] : shard.map) {
             usage += CoinUsage(entry);
@@ -1238,6 +1287,13 @@ void CoinsStore::SanityCheck() const
             if (entry.spent_cell) {
                 ++spent_cells;
                 assert(entry.dirty && !entry.fresh && !entry.owed);
+            }
+            // An entry filed apart from its coin's height is dirty, and the height the coin was made at is
+            // noted, another than the entry's.
+            if (entry.apart) {
+                ++apart;
+                const auto made{shard.made_heights.find(outpoint)};
+                assert(entry.dirty && !SpentEntry(entry) && made != shard.made_heights.end() && made->second != entry.height);
             }
             if (entry.dirty) {
                 ++dirty;
@@ -1250,9 +1306,10 @@ void CoinsStore::SanityCheck() const
             assert(!entry.detached);
         }
         assert(dirty == shard.dirty_count);
+        assert(apart == shard.made_heights.size());
         assert(shard.map.size() == shard.entries);
         assert(shard.map.bucket_count() == shard.buckets);
-        total_bytes += NODE_BYTES * shard.map.size() - Map::SPENT_SAVING * spent_cells + memusage::MallocUsage(Map::BUCKET_BYTES * shard.map.bucket_count()) + memusage::DynamicUsage(shard.dirty_spans) + usage;
+        total_bytes += NODE_BYTES * shard.map.size() - Map::SPENT_SAVING * spent_cells + memusage::MallocUsage(Map::BUCKET_BYTES * shard.map.bucket_count()) + memusage::DynamicUsage(shard.dirty_spans) + memusage::DynamicUsage(shard.made_heights) + usage;
         total_entries += shard.map.size();
         total_dirty += dirty;
         // The span sums are the dirty entries' bytes.
@@ -1288,7 +1345,7 @@ void CoinsStore::FetchInto(std::span<const COutPoint> outpoints, std::span<const
             const auto it{shard.map.find(outpoints[w], hashes[k])};
             if (it == shard.map.end() || SpentEntry(it->second)) continue;
             Reference(it->second);
-            coins[w] = it->second.coin.ToCoin();
+            coins[w] = CoinOf(shard, *it);
             found[w] = 1;
         }
     });

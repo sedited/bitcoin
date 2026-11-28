@@ -29,6 +29,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <new>
 #include <optional>
@@ -39,12 +40,13 @@
 #include <vector>
 
 /**
- * A coin as the store's entries hold it: the amount, the height and the coinbase flag of a Coin, and its output
- * script inline up to INLINE (32) bytes, which covers P2PKH, P2SH and P2WPKH outputs as they are. The three standard
- * outputs that are longer are kept as their 32 bytes of key or hash, the kind saying what goes around them: P2WSH and
- * P2TR (34 bytes) and P2PK with a compressed key (35). Any other longer script is on the heap. Nothing is lost: a
- * Coin converted to a StoredCoin and back is the same coin. 44 bytes aligned to four, where a Coin is 56 aligned to
- * eight, so that an entry and its key pack without padding (CoinsStore::Map::Cell).
+ * A coin as the store's entries hold it: the amount and the coinbase flag of a Coin, and its output script inline
+ * up to INLINE (32) bytes, which covers P2PKH, P2SH and P2WPKH outputs as they are. The three standard outputs that
+ * are longer are kept as their 32 bytes of key or hash, the kind saying what goes around them: P2WSH and P2TR (34
+ * bytes) and P2PK with a compressed key (35). Any other longer script is on the heap. The coin's height is not here:
+ * the entry knows it (CoinsStore::MadeHeight()), in the word it has for its own height. Nothing is lost: a Coin
+ * converted to a StoredCoin and back, with its height, is the same coin. 40 bytes of no alignment, where a Coin is
+ * 56 aligned to eight, so that an entry and its key pack without padding (CoinsStore::Map::Cell).
  */
 class StoredCoin
 {
@@ -74,15 +76,14 @@ public:
     StoredCoin& operator=(const StoredCoin&) = delete;
     StoredCoin& operator=(const Coin& coin)
     {
-        AssignOutput(coin.out.nValue, coin.nHeight, coin.fCoinBase, coin.out.scriptPubKey);
+        AssignOutput(coin.out.nValue, coin.fCoinBase, coin.out.scriptPubKey);
         return *this;
     }
     //! As the assignment of a Coin of these parts, without the Coin.
-    void AssignOutput(CAmount value, uint32_t height, bool coinbase, const CScript& script)
+    void AssignOutput(CAmount value, bool coinbase, const CScript& script)
     {
         Release();
         SetValue(value);
-        nHeight = height;
         fCoinBase = coinbase;
         SetScript(script.data(), script.size());
     }
@@ -93,12 +94,11 @@ public:
     {
         Release();
         SetValue(-1);
-        nHeight = 0;
         fCoinBase = false;
     }
 
-    //! The coin as a Coin: what lookups hand out.
-    Coin ToCoin() const
+    //! The coin as a Coin, made at `height`: what lookups hand out.
+    Coin ToCoin(uint32_t height) const
     {
         Coin coin;
         if (IsSpent()) return coin;
@@ -111,11 +111,10 @@ public:
             const size_t size{Expand(bytes)};
             coin.out.scriptPubKey.assign(bytes, bytes + size);
         }
-        coin.nHeight = nHeight;
+        coin.nHeight = height;
         coin.fCoinBase = fCoinBase;
         return coin;
     }
-    operator Coin() const { return ToCoin(); }
 
     //! As Coin::IsSpent() (CTxOut::IsNull()).
     bool IsSpent() const { return Amount() == -1; }
@@ -125,16 +124,15 @@ public:
 private:
     //! The script's kind: its length where it is inline as it is (0 to INLINE), one of the standard outputs kept as
     //! their 32 bytes, or HEAP, where m_bytes holds the pointer and the allocation the script's length (four bytes)
-    //! and then its bytes.
-    static constexpr uint8_t P2WSH{INLINE + 1}, P2TR{INLINE + 2}, P2PK_EVEN{INLINE + 3}, P2PK_ODD{INLINE + 4}, HEAP{0xff};
+    //! and then its bytes. Seven bits of a byte whose eighth is the coinbase flag.
+    static constexpr uint8_t P2WSH{INLINE + 1}, P2TR{INLINE + 2}, P2PK_EVEN{INLINE + 3}, P2PK_ODD{INLINE + 4}, HEAP{0x7f};
     static_assert(P2PK_ODD < HEAP && INLINE >= sizeof(unsigned char*));
-    uint8_t m_kind{0};
+    uint8_t m_kind : 7 {0};
 
 public:
-    //! One type for both, as in Coin: a compiler that starts a new unit where the type changes (MSVC) would
-    //! not pack a bool into the height's word.
-    uint32_t nHeight : 31 {0};
-    uint32_t fCoinBase : 1 {0};
+    //! One type for both: a compiler that starts a new unit where the type changes (MSVC) would not pack a
+    //! bool into the kind's byte.
+    uint8_t fCoinBase : 1 {0};
 
 private:
     unsigned char m_bytes[INLINE];
@@ -206,7 +204,7 @@ private:
         m_kind = 0;
     }
 };
-static_assert(sizeof(StoredCoin) == 44 && alignof(StoredCoin) == 4);
+static_assert(sizeof(StoredCoin) == 40 && alignof(StoredCoin) == 1);
 
 /**
  * The young tier of the UTXO set: the in-memory layer above the coins
@@ -305,7 +303,8 @@ public:
     bool HaveCoinInCache(const COutPoint& outpoint) const override;
     const Coin& AccessCoin(const COutPoint& outpoint) const override;
     void AddCoin(const COutPoint& outpoint, Coin&& coin, bool possible_overwrite) override;
-    //! Insert a coin known to be absent from the tier and the base (snapshot loading). Marked dirty, not fresh.
+    //! Insert a coin known to be absent from the tier and the base (snapshot loading). Marked dirty, not fresh,
+    //! and filed under the height it was made at: no run may stop at a bound among such coins.
     void EmplaceCoinInternalDANGER(const COutPoint& outpoint, Coin&& coin) override;
     bool SpendCoin(const COutPoint& outpoint, Coin* moveto = nullptr) override;
     //! Write everything dirty synchronously through the base, as a final run, and drop every entry. The
@@ -498,17 +497,19 @@ private:
      * span, where the write-out's bound is found, a clean one among the entries eviction may take; a
      * write-out run and eviction walk the shard's map.
      *
-     * The flags other than `referenced`, with whether the coin is spent, are the entry's state: what
-     * each flag means, which states there are and what leads from one to another is said in
+     * The flags other than `referenced` and `apart`, with whether the coin is spent, are the entry's state:
+     * what each flag means, which states there are and what leads from one to another is said in
      * coins_entry_machine.h, with what each change does to the height the entry is filed under. The flags
-     * and the height are written by Transit() and Enter() alone.
+     * and the height are written by Transit() and Enter() alone, `apart` by NoteApart() and DropApart().
      */
     struct Entry {
         //! The height the entry is filed under, the write-out's age: the last change's as a rule, and an
         //! earlier one's where that change is owed still, or where a change finds the entry dirty
-        //! (coins_entry::Height). A block height, below MAX_FILED_HEIGHT (Enter()). It and the flags share
-        //! one word, of one type for all, as a compiler that starts a new unit where the type changes (MSVC)
-        //! would not pack them. The word comes before the coin: a spent cell is a cell without its coin.
+        //! (coins_entry::Height). A block height, below MAX_FILED_HEIGHT (Enter()). It is the height the coin
+        //! was made at as well, which the coin does not hold, unless `apart` says otherwise (MadeHeight()).
+        //! It and the flags share one word, of one type for all, as a compiler that starts a new unit where
+        //! the type changes (MSVC) would not pack them. The word comes before the coin: a spent cell is a
+        //! cell without its coin.
         uint32_t height : 24 {0};
         uint32_t dirty : 1 {0};
         uint32_t fresh : 1 {0};
@@ -522,6 +523,11 @@ private:
         //! The entry lies in a spent cell (Map::SpentCell): it has no coin, and is spent. `coin` is not there
         //! to be read (SpentEntry(), CoinUsage()).
         uint32_t spent_cell : 1 {0};
+        //! The coin was made at another height than the entry is filed under, which its shard has noted
+        //! (Shard::made_heights): a coin put back that the database holds, filed where it was put back, and a
+        //! coin over a change filed lower. Only a dirty entry with a coin is; with the entry out of its
+        //! shard's counts where the bit changes (DirtyBytes()).
+        uint32_t apart : 1 {0};
         StoredCoin coin;
     };
     static constexpr int MAX_FILED_HEIGHT{1 << 24};
@@ -584,7 +590,7 @@ private:
     public:
         static constexpr uint32_t SLOTS{static_cast<uint32_t>(NODE_REGION_BYTES / sizeof(T))};
         static constexpr unsigned SLOT_BITS{static_cast<unsigned>(std::bit_width(SLOTS))};
-        //! 2^12 regions of 32 MiB for 88-byte cells, 128 GiB of them: the number's top bit is the kind's.
+        //! 2^12 regions of 32 MiB for 84-byte cells, 128 GiB of them: the number's top bit is the kind's.
         static constexpr size_t MAX_REGIONS{size_t{1} << (31 - SLOT_BITS)};
         //! The cells a shard takes at a time: little is left untouched in each of hundreds of shards.
         static constexpr uint32_t CHUNK{static_cast<uint32_t>((size_t{16} << 10) / sizeof(T))};
@@ -911,6 +917,10 @@ private:
         //! Counts the times a write-out settled entries of this shard, or a flush emptied it: an unlocked
         //! read of the base that started before the count moved may predate what was written.
         uint64_t settles GUARDED_BY(mutex){0};
+        //! The heights the coins of the entries filed apart from them were made at (Entry::apart), by
+        //! outpoint. Empty but for what a disconnect put back and what was made over an unwritten change,
+        //! until a run has written them.
+        std::map<COutPoint, uint32_t> made_heights GUARDED_BY(mutex);
     };
     /**
      * The tier's totals: its memory usage, its entries and its dirty entries. The owner asks for them
@@ -922,7 +932,7 @@ private:
      */
     struct alignas(64) Totals {
         //! As DynamicMemoryUsage() reports it: the maps' nodes and bucket arrays, the shards' arrays of
-        //! dirty span sums, and the coins' own memory.
+        //! dirty span sums and heights noted apart, and the coins' own memory.
         std::atomic<int64_t> bytes{0};
         std::atomic<int64_t> entries{0};
         std::atomic<int64_t> dirty{0};
@@ -967,6 +977,23 @@ private:
     static bool OwesErase(const Entry& entry, int height) { return entry.dirty && SpentEntry(entry) && entry.height < height; }
     //! The memory of the entry's coin beside its cell (none in a spent cell).
     static size_t CoinUsage(const Entry& entry) { return entry.spent_cell ? 0 : entry.coin.DynamicMemoryUsage(); }
+    //! The height the entry's coin was made at: the one the entry is filed under, unless noted apart.
+    static uint32_t MadeHeight(const Shard& shard, const Node& node) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex)
+    {
+        if (!node.second.apart) return node.second.height;
+        const auto made{shard.made_heights.find(node.first)};
+        Assert(made != shard.made_heights.end());
+        return made->second;
+    }
+    //! The entry's coin as a Coin (empty where the coin is spent). Not of an entry in a spent cell.
+    static Coin CoinOf(const Shard& shard, const Node& node) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex)
+    {
+        return node.second.coin.ToCoin(MadeHeight(shard, node));
+    }
+    //! The coin written into a detached entry was made at `made`: noted where the entry is filed elsewhere.
+    void NoteApart(Shard& shard, Node& node, int made) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! A detached entry's coin goes, or the entry is filed under its coin's height: nothing is noted of it.
+    void DropApart(Shard& shard, Node& node) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     //! The entry's state: its flags, and whether its coin is spent.
     static State StateOf(const Entry& entry)
     {
@@ -1015,7 +1042,7 @@ private:
     //! A collected entry's value is in the database: clean (erased when spent), unless changed since.
     void SettleNode(Shard& shard, Node& node) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     //! What a lookup has of an entry it found, with the shard held: a copy of the coin, if there is one.
-    static std::optional<Coin> SeenCoin(Entry& entry);
+    static std::optional<Coin> SeenCoin(const Shard& shard, Node& node) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     /**
      * Visit the shards of `count` items, `key(i)` being item i's outpoint: `work(shard, items, hashes)` runs
      * once for every shard that has any, with its lock held, the buckets and nodes of its items asked for
@@ -1026,11 +1053,11 @@ private:
     void VisitShards(size_t count, Key key, Work work) const;
     //! Erase an entry, keeping the shard's counts right.
     void EraseEntry(Shard& shard, Map::iterator it) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
-    //! Write a coin into an entry, inserted just now or there before: out of its shard's counts and into a cell
-    //! where it was there, then `assign(coin)` writes the coin and answers the event and its height, and the
-    //! entry is counted again as its state calls for.
+    //! Write a coin made at `made` into an entry, inserted just now or there before: out of its shard's counts
+    //! and into a cell where it was there, then `assign(coin)` writes the coin and answers the event and its
+    //! height, and the entry is counted again as its state calls for.
     template <typename Assign>
-    void Refile(Shard& shard, Map::iterator it, bool inserted, Assign assign) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    void Refile(Shard& shard, Map::iterator it, bool inserted, int made, Assign assign) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     //! Erase an entry that is out of its shard's counts and whose coin's usage is taken off the books already.
     void EraseDetached(Shard& shard, Map::iterator it) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     //! A detached entry that is spent and stays (an erase the database is owed) moves into a spent cell where
@@ -1085,8 +1112,9 @@ private:
     bool m_run_in_flight{false};
     //! A flush lost changes to a failed write (Flush()). The run it began never ends.
     bool m_flush_failed{false};
-    //! The tier's block has been below the written head since the last final run began (a disconnect):
-    //! every run is final, whatever its caller asked for (BeginWriteOut()).
+    //! The tier's block has been below the written head since the last final run began (a disconnect), or
+    //! coins were put in without their blocks (EmplaceCoinInternalDANGER()): every run is final, whatever
+    //! its caller asked for (BeginWriteOut()).
     bool m_fell_below_written{false};
     //! Restored coins for the next run (KeepWritten()); the owner's alone.
     std::vector<CoinWrite> m_restored;
