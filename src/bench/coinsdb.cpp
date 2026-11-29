@@ -55,6 +55,7 @@
  *   COINSDB_BENCH_ROUNDS write-outs of the churn case (8)
  *   COINSDB_BENCH_FIRST  lookups of the first pass after the open (100000)
  *   COINSDB_BENCH_OPTS   the engine's options, as page=,filter=,tier=,rewrite=,cap=,ceiling=,tasks=
+ *   COINSDB_BENCH_PACE   let the merges catch up after each write-out
  *   COINSDB_BENCH_STEP   wait for a line on the standard input at each step=... line
  */
 namespace {
@@ -72,6 +73,8 @@ struct Config {
     uint64_t first{100'000};
     fs::path dir;
     bool step{false};
+    //! Let the merges catch up after every write-out, as a node that writes out now and then does.
+    bool pace{false};
     coinsdb::Options options;
     int tasks{2};
 };
@@ -92,6 +95,7 @@ Config ReadConfig(const fs::path& fallback_dir)
     const char* dir{std::getenv("COINSDB_BENCH_DIR")}; // NOLINT(concurrency-mt-unsafe)
     config.dir = dir ? fs::PathFromString(dir) : fallback_dir / "coinsdb_bench";
     config.step = std::getenv("COINSDB_BENCH_STEP") != nullptr; // NOLINT(concurrency-mt-unsafe)
+    config.pace = std::getenv("COINSDB_BENCH_PACE") != nullptr; // NOLINT(concurrency-mt-unsafe)
     if (const char* opts{std::getenv("COINSDB_BENCH_OPTS")}) { // NOLINT(concurrency-mt-unsafe)
         std::istringstream in{opts};
         std::string item;
@@ -546,6 +550,16 @@ void AddTx(Run& run, const Backend& backend, uint64_t t, bool erase)
     }
 }
 
+//! The store collects a shard's changes by a walk of its table: in no order, the outputs of one
+//! transaction apart.
+void Scatter(Run& run, uint64_t number)
+{
+    for (size_t s{0}; s < SHARDS; ++s) {
+        InsecureRandomContext rng{Mix(number * SHARDS + s)};
+        std::shuffle(run.shards[s].begin(), run.shards[s].end(), rng);
+    }
+}
+
 //! As the store's count of what a change takes of a batch.
 uint64_t BatchBytes(const CoinWrite& write) { return write.coin ? 45 + write.coin->out.scriptPubKey.size() : 38; }
 
@@ -692,8 +706,10 @@ State Load(const Config& config, Kind kind)
         while (run->changes < config.run_coins && coins + run->changes < config.coins) AddTx(*run, *backend, state.high++, /*erase=*/false);
         coins += run->changes;
         bytes += run->bytes;
+        Scatter(*run, state.runs);
         WriteOut(*backend, *run, state.runs++, times);
         most_files = std::max(most_files, Of(backend->Counts(), "delta_files"));
+        if (config.pace) backend->Settle();
     }
     const auto settle_start{SteadyClock::now()};
     backend->Settle();
@@ -781,10 +797,12 @@ void ChurnCase(const Config& config, Kind kind)
         while (run->changes < config.run_coins) AddTx(*run, *backend, state.high++, /*erase=*/false);
         changes += run->changes;
         bytes += run->bytes;
+        Scatter(*run, state.runs);
         const double wall_before{times.wall};
         WriteOut(*backend, *run, state.runs++, times);
         longest = std::max(longest, times.wall - wall_before);
         most_files = std::max(most_files, Of(backend->Counts(), "delta_files"));
+        if (config.pace) backend->Settle();
     }
     // Lookups before the merges have caught up, and after.
     const uint64_t each{std::min<uint64_t>(config.coins / 4, 200'000)};
