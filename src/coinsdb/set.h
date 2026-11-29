@@ -36,6 +36,9 @@ struct FileSet {
     //! Empty, or the two blocks a run left the coins between: the one it wrote towards, then the
     //! one everything was at before.
     std::vector<uint256> heads;
+    //! The set holds coins of a run that has not ended: they are ahead of `best_block` and `heads`,
+    //! which are those of the database on disk.
+    bool open_run{false};
 };
 
 //! Look a key up: the newest section that knows it answers. False if there is no such coin.

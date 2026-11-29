@@ -64,6 +64,7 @@ add_library(bitcoinkernel
   ../streams.cpp
   ../sync.cpp
   ../txdb.cpp
+  ../txdb_engine.cpp
   ../txgraph.cpp
   ../txmempool.cpp
   ../uint256.cpp

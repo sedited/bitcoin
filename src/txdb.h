@@ -32,6 +32,9 @@ struct CoinsViewOptions {
     uint64_t batch_write_bytes{DEFAULT_DB_CACHE_BATCH};
     //! If non-zero, randomly exit when the database is flushed with (1/ratio) probability.
     int simulate_crash_ratio{0};
+    //! The coins are keys of a LevelDB database. Otherwise they are in a coins database of pages
+    //! (coinsdb::Engine).
+    bool leveldb{true};
 };
 
 /** CCoinsView backed by the coin database (chainstate/) */

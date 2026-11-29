@@ -117,7 +117,7 @@ std::unique_ptr<CoinsDbBackend> MakeLevelDbCoins(const DBParams& db_params, cons
 CCoinsViewDB::CCoinsViewDB(DBParams db_params, CoinsViewOptions options) :
     m_db_params{std::move(db_params)},
     m_options{std::move(options)},
-    m_backend{MakeLevelDbCoins(m_db_params, m_options)} { }
+    m_backend{m_options.leveldb ? MakeLevelDbCoins(m_db_params, m_options) : MakeEngineCoins(m_db_params, m_options)} { }
 
 CCoinsViewDB::~CCoinsViewDB()
 {

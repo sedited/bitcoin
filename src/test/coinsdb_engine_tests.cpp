@@ -853,9 +853,12 @@ BOOST_AUTO_TEST_CASE(a_damaged_superblock)
                                            "base.0.000000000001", "delta.00000000000a", "superblock.2", "CURRENT"};
     for (const std::string& name : foreign) {
         put(named, name);
+        BOOST_CHECK(!IsDatabaseFile(name));
     }
     put(named, DeltaFileName(77));
     put(named, BaseFileName(63, 78));
+    BOOST_CHECK(IsDatabaseFile(DeltaFileName(77)) && IsDatabaseFile(BaseFileName(63, 78)) && IsDatabaseFile(DeltaFileName(1234567890123)));
+    BOOST_CHECK(IsDatabaseFile(SuperblockName(0)) && IsDatabaseFile(SuperblockName(1)));
     {
         Engine engine{named, options};
         BOOST_CHECK(Is(engine, script.durable.back()));

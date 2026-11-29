@@ -138,6 +138,7 @@ add_executable(test_bitcoin
   translation_tests.cpp
   txdownload_tests.cpp
   txgraph_tests.cpp
+  txdb_engine_tests.cpp
   txindex_tests.cpp
   txospenderindex_tests.cpp
   txpackage_tests.cpp

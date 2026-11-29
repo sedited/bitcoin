@@ -43,5 +43,9 @@ public:
 
 //! The coins as keys of a LevelDB database.
 std::unique_ptr<CoinsDbBackend> MakeLevelDbCoins(const DBParams& db_params, const CoinsViewOptions& options);
+//! The coins in a coins database of pages (coinsdb::Engine). Of the parameters it takes where the
+//! files are or that they are in memory, whether to wipe them, whether to obfuscate, and whether
+//! to compact at once; it keeps no cache of its own.
+std::unique_ptr<CoinsDbBackend> MakeEngineCoins(const DBParams& db_params, const CoinsViewOptions& options);
 
 #endif // BITCOIN_TXDB_BACKEND_H

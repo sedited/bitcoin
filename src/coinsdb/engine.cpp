@@ -53,6 +53,11 @@ bool IsCoinsFile(std::string_view name)
     if (name.starts_with("base.")) return name.size() > 8 && number(name.substr(5, 2), 2) && name[7] == '.' && number(name.substr(8), 12);
     return false;
 }
+} // namespace
+
+bool IsDatabaseFile(const std::string& name) { return IsCoinsFile(name) || name == SuperblockName(0) || name == SuperblockName(1); }
+
+namespace {
 
 //! How a superblock lists a file.
 FileEntry ListFile(uint64_t number, bool base, uint64_t live)
@@ -260,6 +265,7 @@ void Engine::ReplaceSet()
     set->best_block = m_durable.best_block;
     set->heads = m_durable.heads;
     for (auto entry{m_entries.rbegin()}; entry != m_entries.rend(); ++entry) {
+        if (!entry->listed) set->open_run = true;
         for (const TableSection& section : entry->table->Sections()) {
             if (entry->live >> section.info.partition & 1) set->stacks[section.info.partition].push_back({entry->table, &section});
         }

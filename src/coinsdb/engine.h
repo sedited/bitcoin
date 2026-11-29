@@ -130,6 +130,9 @@ struct Stats {
     uint64_t waited_micros{0};
 };
 
+//! Whether a file of this name is one a database keeps in its directory.
+bool IsDatabaseFile(const std::string& name);
+
 class Engine
 {
 public:
