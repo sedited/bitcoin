@@ -1222,7 +1222,9 @@ public:
     }
 
     //! The coin of each of the block's inputs by position (the coinbase has none), from the window's outputs,
-    //! the tier or the database; a spent coin where there is none. The view is left as it was.
+    //! the tier or the database; a spent coin where there is none. The view is left as it was. The reads
+    //! of the database are shared with the workers of the pool that have nothing else to run; a read that
+    //! fails on one of those ends the node there.
     void ResolveInputs(const CBlock& block, std::vector<Coin>& coins);
     //! The transaction at `position` is being checked (BlockValidationContext::window_tx): the block's outputs
     //! are not added to the view, and its reads find those of the transactions below in the overlay; a lookup
@@ -1277,6 +1279,8 @@ protected:
 
 private:
     CoinsStore& m_store;
+    //! The pool the view's prefetch runs on: ResolveInputs() shares its reads of the database with it.
+    const util::NotNullSharedPtr<ThreadPool> m_pool;
     bool m_keep_base_reads{false};
     const WindowCoinSource* m_overlay{nullptr};
     int m_overlay_height{0};
