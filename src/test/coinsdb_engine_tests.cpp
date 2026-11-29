@@ -541,6 +541,38 @@ BOOST_AUTO_TEST_CASE(what_is_written_is_read)
     }
 }
 
+// A write call orders its changes by the head of the transaction id and the output index, and by
+// the keys themselves only where two transaction ids share that head. Five that do, their outputs
+// in no order and some changed twice, among others that do not.
+BOOST_AUTO_TEST_CASE(transaction_ids_that_share_their_head)
+{
+    const Options options{TestOptions(256)};
+    FastRandomContext rng{true};
+    MemoryFiles files;
+    Engine engine{files, options};
+    const uint256 head{rng.rand256()};
+    std::vector<uint256> txids;
+    while (txids.size() < 5) {
+        uint256 txid{rng.rand256()};
+        std::copy_n(head.begin(), 8, txid.begin());
+        if (engine.GetHasher().Partition(txid) == 7) txids.push_back(txid);
+    }
+    Call call;
+    for (uint32_t i{0}; i < 500; ++i) {
+        const Key key{i % 5 == 4 ? rng.rand256() : txids[rng.randrange(txids.size())], uint32_t(rng.randrange(60))};
+        if (rng.randrange(4) == 0) {
+            call.Erase(key);
+        } else {
+            call.Put(key, RandomValue(rng, 20));
+        }
+    }
+    engine.WriteCoins(call.changes, call.values);
+    Model model;
+    call.ApplyTo(model);
+    BOOST_CHECK(model.size() > 150 && model.size() < call.changes.size());
+    CheckCoins(engine, model);
+}
+
 BOOST_AUTO_TEST_CASE(a_new_database_draws_its_salt)
 {
     MemoryFiles a, b;

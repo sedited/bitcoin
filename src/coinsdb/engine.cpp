@@ -285,39 +285,77 @@ std::shared_ptr<const Table> Engine::WriteDelta(std::span<const Change> changes,
     Assert(!changes.empty() && changes.size() <= std::numeric_limits<uint32_t>::max());
     const uint64_t number{WITH_LOCK(m_mutex, return m_next_file++)};
 
-    // The order of the file: the partition, then the key. The partition and the head of the
-    // transaction id decide nearly every comparison, and they lie side by side here.
+    // The order of the file: the partition, then the key. The changes lie where the caller made
+    // them, and to go to them is what costs here. The sort does not: the partition, the head of
+    // the transaction id and the output index lie side by side.
     struct Slot {
         uint64_t rank;
+        uint32_t n;
         uint32_t index;
     };
     std::vector<Slot> order(changes.size());
     for (uint32_t i{0}; i < order.size(); ++i) {
-        const uint256& txid{changes[i].key.txid};
-        order[i] = {uint64_t{m_hasher.Partition(txid)} << 58 | ReadBE64(txid.data()) >> 6, i};
+        const Key& key{changes[i].key};
+        order[i] = {uint64_t{m_hasher.Partition(key.txid)} << 58 | ReadBE64(key.txid.data()) >> 6, key.n, i};
     }
-    std::sort(order.begin(), order.end(), [&](const Slot& a, const Slot& b) {
+    std::sort(order.begin(), order.end(), [](const Slot& a, const Slot& b) {
         if (a.rank != b.rank) return a.rank < b.rank;
-        if (const int c{Compare(changes[a.index].key, changes[b.index].key)}) return c < 0;
+        if (a.n != b.n) return a.n < b.n;
         return a.index < b.index;
     });
 
     TableWriter writer{m_files, DeltaFileName(number), number, m_params, m_options.filter_bits};
     std::optional<uint32_t> section;
-    for (size_t i{0}; i < order.size(); ++i) {
-        const Change& change{changes[order[i].index]};
-        // Of a key the call changes twice, the later change is the one.
-        if (i + 1 < order.size() && changes[order[i + 1].index].key == change.key) continue;
-        const uint32_t partition{uint32_t(order[i].rank >> 58)};
-        if (section != partition) {
-            writer.StartSection(partition);
-            section = partition;
+    // The changes are fetched a block at a time, and then their values, before the block is
+    // written: these fetches do not wait for one another, as those of one record after the other
+    // would. A block ends where the head of the transaction id changes.
+    struct Fetched {
+        uint64_t rank;
+        Change change;
+    };
+    constexpr size_t BLOCK{64};
+    std::vector<Fetched> block;
+    std::vector<std::byte> block_values;
+    for (size_t at{0}; at < order.size();) {
+        size_t end{std::min(at + BLOCK, order.size())};
+        while (end < order.size() && order[end].rank == order[end - 1].rank) ++end;
+        block.clear();
+        for (; at < end; ++at) block.push_back({order[at].rank, changes[order[at].index]});
+        // Slots of one rank are the outputs of one transaction, and in their order then. Only
+        // where two transaction ids share their head are they not, and the keys give the order.
+        bool ordered{true};
+        for (size_t k{1}; k < block.size(); ++k) {
+            ordered &= block[k - 1].rank != block[k].rank || block[k - 1].change.key.txid == block[k].change.key.txid;
         }
-        if (change.size == Change::ERASED) {
-            writer.AddErased(change.key);
-        } else {
+        if (!ordered) {
+            std::stable_sort(block.begin(), block.end(), [](const Fetched& a, const Fetched& b) {
+                if (a.rank != b.rank) return a.rank < b.rank;
+                return Compare(a.change.key, b.change.key) < 0;
+            });
+        }
+        block_values.clear();
+        for (Fetched& fetched : block) {
+            Change& change{fetched.change};
+            if (change.size == Change::ERASED) continue;
             Assert(change.offset <= values.size() && change.size <= values.size() - change.offset);
-            writer.Add(change.key, values.subspan(change.offset, change.size));
+            const Bytes value{values.subspan(change.offset, change.size)};
+            change.offset = block_values.size();
+            block_values.insert(block_values.end(), value.begin(), value.end());
+        }
+        for (size_t k{0}; k < block.size(); ++k) {
+            const Change& change{block[k].change};
+            // Of a key the call changes twice, the later change is the one.
+            if (k + 1 < block.size() && block[k + 1].change.key == change.key) continue;
+            const uint32_t partition{uint32_t(block[k].rank >> 58)};
+            if (section != partition) {
+                writer.StartSection(partition);
+                section = partition;
+            }
+            if (change.size == Change::ERASED) {
+                writer.AddErased(change.key);
+            } else {
+                writer.Add(change.key, Bytes{block_values}.subspan(change.offset, change.size));
+            }
         }
     }
     const uint64_t records{writer.Records()};
