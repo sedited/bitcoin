@@ -76,6 +76,11 @@ public:
 
     //! Return a property value of the database, if available.
     std::optional<std::string> GetDBProperty(const std::string& property);
+
+    //! Set when the database keeps the coins in parts by the leading bits of a SipHash of the txid: the
+    //! keys of that hash. A cache above that divides its coins by the same bits (CoinsStore::ShardIndex())
+    //! hands the database changes of few parts with each of its own.
+    std::optional<std::pair<uint64_t, uint64_t>> ShardSalt() const;
 };
 
 #endif // BITCOIN_TXDB_H

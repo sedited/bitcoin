@@ -1896,7 +1896,7 @@ CoinsViews::CoinsViews(DBParams db_params, CoinsViewOptions options)
 void CoinsViews::InitCache(util::NotNullSharedPtr<ThreadPool> connect_pool, int window)
 {
     AssertLockHeld(::cs_main);
-    m_store = std::make_unique<CoinsStore>(&m_catcherview);
+    m_store = std::make_unique<CoinsStore>(&m_catcherview, CoinsStore::DEFAULT_SHARDS, /*deterministic=*/false, m_dbview.ShardSalt());
     m_apply_views.clear();
     for (int i{0}; i < std::max(window, 1); ++i) {
         m_apply_views.push_back(std::make_unique<BlockApplyView>(*m_store, connect_pool));

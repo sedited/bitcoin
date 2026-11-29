@@ -246,6 +246,11 @@ public:
     size_t EstimateSize() const override;
     void CompactFull() override { m_engine->RequestFullMerge(); }
     std::optional<std::string> GetProperty(const std::string& property) override;
+    std::optional<std::pair<uint64_t, uint64_t>> ShardSalt() const override
+    {
+        const coinsdb::Salt salt{m_engine->Params().salt};
+        return std::pair{salt.k0, salt.k1};
+    }
 };
 
 EngineCoins::EngineCoins(const DBParams& db_params, const CoinsViewOptions& options)

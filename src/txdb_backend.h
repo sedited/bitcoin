@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct CoinsViewOptions;
@@ -39,6 +40,9 @@ public:
     //! Returns when the database is as compact as it gets, or when that has been asked for.
     virtual void CompactFull() = 0;
     virtual std::optional<std::string> GetProperty(const std::string& property) = 0;
+    //! Set by a database that keeps the coins in parts by the leading bits of a SipHash of the txid:
+    //! the keys of that hash.
+    virtual std::optional<std::pair<uint64_t, uint64_t>> ShardSalt() const { return std::nullopt; }
 };
 
 //! The coins as keys of a LevelDB database.

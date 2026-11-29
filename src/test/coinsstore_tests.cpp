@@ -4,6 +4,7 @@
 
 #include <coins.h>
 #include <coinsstore.h>
+#include <crypto/siphash.h>
 #include <dbwrapper.h>
 #include <kernel/coinstats.h>
 #include <memusage.h>
@@ -2649,6 +2650,70 @@ BOOST_FIXTURE_TEST_CASE(utxo_stats_refused_while_a_run_marker_is_open, TestChain
     BOOST_REQUIRE(after);
     BOOST_CHECK_EQUAL(after->nHeight, tip_height);
     BOOST_CHECK_EQUAL(after->coins_count, 2U);
+}
+
+//! Over a database that keeps the coins in parts by a hash of the txid, the store divides them by the same
+//! hash: a shard's coins are of one part. A run and a flush leave the database with every change.
+BOOST_AUTO_TEST_CASE(shards_by_the_hash_of_the_database)
+{
+    CCoinsViewDB by_key{MemoryDb("keys"), {.leveldb = true}};
+    BOOST_CHECK(!by_key.ShardSalt());
+    CCoinsViewDB db{MemoryDb("store"), {.leveldb = false}};
+    const auto salt{db.ShardSalt()};
+    BOOST_REQUIRE(salt);
+    const PresaltedSipHasher hasher{salt->first, salt->second};
+    CoinsStore store{&db, 256, /*deterministic=*/false, salt};
+    store.SetBaseWrites(20000, /*concurrent=*/true);
+    store.SetFlushHelpers(FlushHelpers());
+    const auto hash{[](int height) { return uint256{static_cast<uint8_t>(height)}; }};
+    std::map<COutPoint, Coin> expected;
+    std::set<size_t> shards;
+    const auto add{[&](int height, int count) {
+        store.SetBestBlock(hash(height), height);
+        for (int i{0}; i < count; ++i) {
+            const COutPoint outpoint{Txid::FromUint256(m_rng.rand256()), uint32_t(i % 3)};
+            // The database has 64 parts, by the six leading bits of the hash: four of the 256 shards to a part.
+            BOOST_REQUIRE_EQUAL(store.ShardIndex(outpoint) / 4, hasher(outpoint.hash.ToUint256()) >> 58);
+            shards.insert(store.ShardIndex(outpoint));
+            Coin coin{RandomCoin(m_rng, height)};
+            expected[outpoint] = coin;
+            store.AddCoin(outpoint, std::move(coin), false);
+        }
+    }};
+    add(1, 3000);
+    add(2, 1000);
+    BOOST_CHECK_GT(shards.size(), 200U);
+
+    auto run{store.BeginWriteOut(/*bound_height=*/1, /*head_height=*/2, hash(2), /*final=*/false)};
+    BOOST_REQUIRE(run);
+    store.StreamWriteOut(*run, hash);
+    store.CommitWriteOut(*run);
+    BOOST_CHECK_EQUAL(run->count, 3000U);
+    BOOST_CHECK((db.GetHeadBlocks() == std::vector<uint256>{hash(2), hash(1)}));
+
+    store.SetBestBlock(hash(3), 3);
+    for (auto it{expected.begin()}; it != expected.end();) {
+        if (m_rng.randrange(3) == 0) {
+            BOOST_CHECK(store.SpendCoin(it->first));
+            it = expected.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    store.Flush();
+    BOOST_CHECK(db.GetBestBlock() == hash(3));
+    BOOST_CHECK(db.GetHeadBlocks().empty());
+    size_t count{0};
+    for (const auto cursor{db.Cursor()}; cursor->Valid(); cursor->Next()) {
+        COutPoint outpoint;
+        Coin coin;
+        BOOST_REQUIRE(cursor->GetKey(outpoint) && cursor->GetValue(coin));
+        BOOST_REQUIRE(expected.contains(outpoint));
+        BOOST_CHECK_MESSAGE(Same(coin, expected.at(outpoint)), "mismatch at " << outpoint.ToString());
+        ++count;
+    }
+    BOOST_CHECK_EQUAL(count, expected.size());
+    store.SanityCheck();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

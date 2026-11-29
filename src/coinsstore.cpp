@@ -25,8 +25,10 @@
 #include <sys/mman.h>
 #endif
 
-CoinsStore::CoinsStore(CCoinsView* base_view, size_t shards, bool deterministic)
-    : CCoinsViewCache(base_view, deterministic), m_key_hasher{deterministic}, m_shards(std::max<size_t>(1, shards))
+CoinsStore::CoinsStore(CCoinsView* base_view, size_t shards, bool deterministic, std::optional<std::pair<uint64_t, uint64_t>> shard_salt)
+    : CCoinsViewCache(base_view, deterministic), m_key_hasher{deterministic},
+      m_shard_hasher{shard_salt ? std::optional<PresaltedSipHasher>{std::in_place, shard_salt->first, shard_salt->second} : std::nullopt},
+      m_shards(std::max<size_t>(1, shards))
 {
     for (Shard& shard : m_shards) {
         LOCK(shard.mutex);
@@ -841,7 +843,8 @@ struct WriteSorter {
  * of the txid and, where they are equal, by the outpoint (the order of the keys, but among the outputs
  * past the 16511th of one transaction, whose index is a byte longer in the key). The database finds the
  * place of a key next to the last one it took faster than the place of a key anywhere, and a batch it
- * cuts at its batch size (CCoinsViewDB::WriteRun()) is then cut along its keys.
+ * cuts at its batch size (CCoinsViewDB::WriteRun()) is then cut along its keys. For a database that
+ * keeps the coins by a hash of the txid (m_shard_hasher) there is no such order to hand them over in.
  */
 static void SortWrites(std::vector<CoinWrite>& writes, size_t from, WriteSorter& sorter)
 {
@@ -948,7 +951,7 @@ void CoinsStore::StreamWriteOut(WriteOutRun& run, const std::function<uint256(in
     const auto write_chunk{[&] {
         if (writes.empty()) return;
         // Nothing below goes by a write's place: the nodes are settled by their own list.
-        SortWrites(writes, 0, sorter);
+        if (!m_shard_hasher) SortWrites(writes, 0, sorter);
         // Under the run's two heads (BeginWriteOut()).
         base->WriteRun(writes, run.new_head, run.old_head, /*final=*/false);
         for (size_t i{0}; i < spans.size(); ++i) {
@@ -1084,7 +1087,7 @@ uint64_t CoinsStore::WipeShard(Shard& shard, WipeWorker& worker)
     // The map hands its entries out in the order of their hashes, and no batch ends during the walk for
     // that reason: what the walk has passed at any point is spread over the shard's whole range of keys,
     // and so is the rest, and two batches with a part each would cover the same range.
-    SortWrites(worker.writes, from, worker.sorter);
+    if (!m_shard_hasher) SortWrites(worker.writes, from, worker.sorter);
     shard.map.rehash(0);
     Resized(shard);
     ++shard.settles;

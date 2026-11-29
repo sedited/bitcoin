@@ -286,8 +286,10 @@ public:
     //! empty shard is a few hundred bytes.
     static constexpr size_t DEFAULT_SHARDS{256};
     //! `deterministic` fixes the salt of the shards' key hash (KeyHash()), as it does the cache base's
-    //! (CCoinsViewCache), whose own map the store does not use.
-    explicit CoinsStore(CCoinsView* base_view, size_t shards = DEFAULT_SHARDS, bool deterministic = false);
+    //! (CCoinsViewCache), whose own map the store does not use. `shard_salt` is what the database says
+    //! of the shards (ShardIndex(), CCoinsViewDB::ShardSalt()).
+    explicit CoinsStore(CCoinsView* base_view, size_t shards = DEFAULT_SHARDS, bool deterministic = false,
+                        std::optional<std::pair<uint64_t, uint64_t>> shard_salt = {});
 
     // CCoinsView
     //! The entry's coin as a copy, bringing it in from the base on a miss; nullopt if absent or spent.
@@ -371,14 +373,24 @@ public:
         const CScript* script{nullptr};
     };
     /**
-     * The shard of an outpoint, by the leading bytes of its txid as the database's key begins with them:
-     * the shards are consecutive ranges of the database's keys in the order of their index
-     * (SetBaseWrites()), and a commit groups a block's changes by it. A transaction's outputs share a shard.
-     * Whoever makes a transaction can pick its shard by grinding, which buys contention on that shard and a
-     * larger share of a forced flush's scratch memory (WipeShard() stages a whole shard's changes), and
-     * nothing else: an entry's place in the shard's map is by the salted hash.
+     * The shard of an outpoint. A transaction's outputs share a shard, and a commit groups a block's
+     * changes by it. The shards are consecutive ranges of what the database keeps the coins by, in the
+     * order of their index (SetBaseWrites()), and the database says which that is:
+     *
+     * - The keys in their order, which begin with the txid: the shard goes by the txid's leading bytes.
+     *   Whoever makes a transaction can pick its shard by grinding, which buys contention on that shard
+     *   and a larger share of a forced flush's scratch memory (WipeShard() stages a whole shard's
+     *   changes), and nothing else: an entry's place in the shard's map is by the salted hash.
+     * - A hash of the txid under a key of the database's own: the shard goes by the same hash, and no
+     *   one outside picks it. It is a second hash beside the one of an entry's place in the shard's map
+     *   (KeyHash()), whose key the process draws and no file holds.
      */
-    size_t ShardIndex(const COutPoint& outpoint) const { return (uint64_t{ReadBE32(outpoint.hash.ToUint256().data())} * m_shards.size()) >> 32; }
+    size_t ShardIndex(const COutPoint& outpoint) const
+    {
+        const uint256& txid{outpoint.hash.ToUint256()};
+        const uint64_t pick{m_shard_hasher ? (*m_shard_hasher)(txid) >> 32 : uint64_t{ReadBE32(txid.data())}};
+        return (pick * m_shards.size()) >> 32;
+    }
     //! What ApplyConfirmed() tells of a call, for the caller that takes its changes back.
     struct ConfirmedReport {
         //! The changes that were not made, by the address of their outpoint.
@@ -1100,6 +1112,8 @@ private:
     }
 
     const SaltedCoinsCacheHasher m_key_hasher;
+    //! Set when the database keeps the coins by this hash of the txid (ShardIndex()).
+    const std::optional<PresaltedSipHasher> m_shard_hasher;
     //! The memory of the shards' cells, which outlives their maps.
     Map::Pools m_pools;
     mutable std::vector<Shard> m_shards;
