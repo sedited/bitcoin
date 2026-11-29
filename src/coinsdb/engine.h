@@ -7,6 +7,7 @@
 
 #include <coinsdb/files.h>
 #include <coinsdb/format.h>
+#include <coinsdb/machines.h>
 #include <coinsdb/set.h>
 #include <coinsdb/table.h>
 #include <sync.h>
@@ -14,11 +15,14 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 /**
@@ -33,8 +37,15 @@
  * is listed as a whole by the call that ends it, so a power cut leaves the database at the end of
  * a run, with the heads that run named, and never inside one.
  *
- * The engine does all its file work through the Files it is given, starts no thread, and keeps
- * nothing in memory but the page indexes and filters of its files.
+ * Merges keep a partition's stack short. Delta sections of similar size are merged into one, and
+ * once a partition's deltas are a fraction of its base, base and deltas are written again as a
+ * new base, in which what was erased is gone. A merge takes only sections the superblock on disk
+ * lists and replaces them in one superblock, so it never carries part of a run to disk ahead of
+ * the run's end.
+ *
+ * The engine does all its file work through the Files it is given, starts no thread (its merges
+ * are tasks handed to a Runner), and keeps nothing in memory but the page indexes and filters of
+ * its files.
  */
 namespace coinsdb {
 //! One change of a write call.
@@ -48,6 +59,16 @@ struct Change {
     uint32_t size{ERASED};
 };
 
+//! Runs the merges of an engine, which has no thread of its own.
+class Runner
+{
+public:
+    virtual ~Runner() = default;
+    //! Run `task` once, now or later, on any thread. A task that has not started when its engine
+    //! is closed does nothing when it is run.
+    virtual void Run(std::function<void()> task) = 0;
+};
+
 struct Options {
     //! The page size of a database this open creates. One that exists keeps its own.
     uint32_t page_size{DEFAULT_PAGE_SIZE};
@@ -56,6 +77,20 @@ struct Options {
     //! The salt and obfuscation key of a database this open creates. Drawn at random unless set.
     std::optional<Salt> salt;
     std::optional<std::array<std::byte, Obfuscation::KEY_SIZE>> obfuscation;
+
+    //! Gets the merges as tasks. Without one, the only merges are those of MergeOne().
+    Runner* runner{nullptr};
+    //! The tasks the engine has at the runner at one time, at most.
+    uint32_t merge_tasks{2};
+    //! A base is written again with the deltas above it once they are this many percent of it.
+    uint32_t rewrite_percent{25};
+    //! This many neighbouring delta sections of similar size are merged into one.
+    uint32_t tier_width{4};
+    //! The bytes of listed delta sections above which a write call waits for merges, which then
+    //! go by this number and not by sizes.
+    uint64_t delta_cap{uint64_t{1} << 30};
+    //! The count of delta files above which the oldest is merged away, whatever the sizes say.
+    uint32_t file_ceiling{512};
 };
 
 //! What the engine counted since it was opened, and what it holds.
@@ -78,8 +113,21 @@ struct Stats {
     uint64_t unlisted_files{0};
     uint64_t base_bytes{0};
     uint64_t delta_bytes{0};
+    //! The bytes of the live sections of listed delta files: what the cap counts.
+    uint64_t listed_delta_bytes{0};
     //! The page indexes and filters in memory.
     uint64_t memory{0};
+    uint64_t merges{0};
+    //! Of the merges, those that wrote a base.
+    uint64_t base_merges{0};
+    uint64_t merge_bytes_read{0};
+    uint64_t merge_bytes_written{0};
+    //! Files without a live section that are still on disk.
+    uint64_t retired_files{0};
+    uint64_t files_removed{0};
+    //! Write calls that waited for merges, and for how long together.
+    uint64_t waits{0};
+    uint64_t waited_micros{0};
 };
 
 class Engine
@@ -89,7 +137,8 @@ public:
     //! removed. Throws Corruption if what is there is not a database this code can read, FileError
     //! if a file operation fails.
     Engine(Files& files, const Options& options);
-    //! Does no file operation.
+    //! Does no file operation. A merge under way is given up, and the call returns when no task
+    //! of the engine is running.
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -121,10 +170,23 @@ public:
      * A call that throws leaves the run unlisted for good, as does a run that never ends: the
      * coins stay readable until the engine is closed, and the next open finds the database at
      * the run before.
+     *
+     * A call with changes waits while the listed deltas are over the cap and merges are bringing
+     * them down. What a run in flight wrote is not listed and does not count, so a run of any size
+     * never waits for itself. A merge that failed makes every later call with changes throw.
      */
     void WriteRun(std::span<const Change> changes, Bytes values, const uint256& new_head, const uint256& old_head, bool final) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
     //! Write changes outside a run: one delta file, listed at once, alone, with the heads left as they are.
     void WriteCoins(std::span<const Change> changes, Bytes values) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+
+    /**
+     * Do the merge that is due most, if one is, then remove the retired files that nothing names
+     * any more. A task at the runner does this until nothing is due. Returns whether a merge
+     * was done. Throws what a file operation throws.
+     */
+    bool MergeOne() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+    //! Ask for the listed deltas of every partition to be merged into its base, whatever their sizes.
+    void RequestFullMerge() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
 
     Stats GetStats() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
@@ -142,11 +204,64 @@ private:
         uint256 best_block;
         std::vector<uint256> heads;
     };
+    //! A file on its way out (RETIRE_TABLE).
+    struct Retired {
+        std::string name;
+        //! Null for a file found at the open, which nothing in memory ever read.
+        std::shared_ptr<const Table> table;
+        //! The generation of the first superblock that did not list the file.
+        uint64_t generation{0};
+        RetireState state{RetireState::Unlisted};
+    };
     //! What an open found.
     struct Start {
         Superblock superblock;
         int slot{0};
         std::vector<Entry> entries;
+        std::vector<Retired> retired;
+    };
+    //! The sections of one partition a merge takes: neighbours in the partition's stack.
+    struct MergePlan {
+        uint32_t partition{0};
+        //! The oldest first.
+        std::vector<std::shared_ptr<const Table>> inputs;
+        //! The oldest input is the oldest section of the partition: the output is its base, and
+        //! what was erased is left out of it.
+        bool to_base{false};
+    };
+    //! What a task at the runner reaches its engine through, and the engine's end waits on.
+    struct Link {
+        Mutex mutex;
+        std::condition_variable cv;
+        //! Null once the engine is closed.
+        Engine* engine GUARDED_BY(mutex){nullptr};
+        int running GUARDED_BY(mutex){0};
+
+        void Open(Engine* opened) EXCLUSIVE_LOCKS_REQUIRED(!mutex)
+        {
+            LOCK(mutex);
+            engine = opened;
+        }
+        //! The engine, which then stays until Leave(), or null.
+        Engine* Enter() EXCLUSIVE_LOCKS_REQUIRED(!mutex)
+        {
+            LOCK(mutex);
+            if (engine) ++running;
+            return engine;
+        }
+        void Leave() EXCLUSIVE_LOCKS_REQUIRED(!mutex)
+        {
+            LOCK(mutex);
+            --running;
+            cv.notify_all();
+        }
+        //! No task enters from here on; returns when none is inside.
+        void Close() EXCLUSIVE_LOCKS_REQUIRED(!mutex)
+        {
+            WAIT_LOCK(mutex, lock);
+            engine = nullptr;
+            cv.wait(lock, [&]() EXCLUSIVE_LOCKS_REQUIRED(mutex) { return running == 0; });
+        }
     };
     static Start Recover(Files& files, const Options& options);
     Engine(Files& files, const Options& options, Start&& start);
@@ -183,6 +298,29 @@ private:
     uint64_t m_bytes_written GUARDED_BY(m_mutex){0};
     uint64_t m_publishes GUARDED_BY(m_mutex){0};
 
+    //! Bit p: a merge of partition p is under way. A partition has one merge at a time.
+    uint64_t m_merging GUARDED_BY(m_mutex){0};
+    //! Bit p: a merge of everything listed in partition p was asked for.
+    uint64_t m_full GUARDED_BY(m_mutex){0};
+    //! Where the search for a partition to merge by its sizes starts.
+    uint32_t m_merge_next GUARDED_BY(m_mutex){0};
+    std::vector<Retired> m_retired GUARDED_BY(m_mutex);
+    //! The tasks at the runner.
+    uint32_t m_tasks GUARDED_BY(m_mutex){0};
+    //! What a merge in a task threw. No merge follows it.
+    std::optional<std::string> m_merge_error GUARDED_BY(m_mutex);
+    //! Signalled when a merge is listed, fails, or a task ends.
+    std::condition_variable m_merge_cv;
+    uint64_t m_merges GUARDED_BY(m_mutex){0};
+    uint64_t m_base_merges GUARDED_BY(m_mutex){0};
+    uint64_t m_merge_bytes_read GUARDED_BY(m_mutex){0};
+    uint64_t m_merge_bytes_written GUARDED_BY(m_mutex){0};
+    uint64_t m_files_removed GUARDED_BY(m_mutex){0};
+    uint64_t m_waits GUARDED_BY(m_mutex){0};
+    uint64_t m_waited_micros GUARDED_BY(m_mutex){0};
+    std::atomic<bool> m_closing{false};
+    const std::shared_ptr<Link> m_link;
+
     //! Guards the pointer alone. Taken last.
     mutable Mutex m_set_mutex;
     std::shared_ptr<const FileSet> m_set GUARDED_BY(m_set_mutex);
@@ -197,6 +335,24 @@ private:
     //! only one the superblock lists anew; without it, every unlisted file is listed. `heads`: the
     //! heads the superblock names, or those it named before.
     void Publish(const std::shared_ptr<const Table>& own, const std::optional<Heads>& heads) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+
+    uint64_t ListedDeltaBytes() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    //! Wait while the listed deltas are over the cap and tasks are at work on them.
+    void WaitForMerges() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    //! The merge that is due most among the partitions no merge is under way in.
+    std::optional<MergePlan> PickMerge() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    //! PickMerge(), and the partition is taken.
+    std::optional<MergePlan> PlanMerge() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    //! Take a planned merge through MERGE_TABLE. The partition is free again when this returns or throws.
+    void RunMerge(const MergePlan& plan) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+    bool Removable(const Retired& retired) const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    bool HasRemovable() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    //! Step every retired file that nothing names any more through RETIRE_TABLE.
+    void Retire() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    //! Hand tasks to the runner while work is due and fewer than Options::merge_tasks are there.
+    void Schedule() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+    //! A task: merges until none is due, then retirement.
+    void Work() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
 };
 } // namespace coinsdb
 

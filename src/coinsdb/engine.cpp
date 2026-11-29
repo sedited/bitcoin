@@ -9,13 +9,17 @@
 #include <random.h>
 #include <tinyformat.h>
 #include <util/check.h>
+#include <util/time.h>
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace coinsdb {
 namespace {
@@ -29,6 +33,15 @@ void Step(const util::TransitionTable<State, Event, N>& table, State& state, Eve
     state = *next;
 }
 
+//! Runs something at the end of a scope, however the scope ends.
+template <typename F>
+struct AtExit {
+    F at_exit;
+    ~AtExit() { at_exit(); }
+};
+template <typename F>
+AtExit(F) -> AtExit<F>;
+
 //! Whether a name is one the database gives a file of coins. Nothing else in the directory is the
 //! database's to remove.
 bool IsCoinsFile(std::string_view name)
@@ -39,6 +52,12 @@ bool IsCoinsFile(std::string_view name)
     if (name.starts_with("delta.")) return number(name.substr(6), 12);
     if (name.starts_with("base.")) return name.size() > 8 && number(name.substr(5, 2), 2) && name[7] == '.' && number(name.substr(8), 12);
     return false;
+}
+
+//! How a superblock lists a file.
+FileEntry ListFile(uint64_t number, bool base, uint64_t live)
+{
+    return {.number = number, .base = base, .partition = base ? uint32_t(std::countr_zero(live)) : 0, .live = base ? 0 : live};
 }
 
 std::string FileName(const FileEntry& file) { return file.base ? BaseFileName(file.partition, file.number) : DeltaFileName(file.number); }
@@ -144,8 +163,20 @@ Engine::Start Engine::Recover(Files& files, const Options& options)
     Step(RECOVER_TABLE, state, RecoverStep::Clean, [&] {
         std::set<std::string> listed;
         for (const FileEntry& file : superblock.files) listed.insert(FileName(file));
+        //! What only the superblock of the other slot lists.
+        std::set<std::string> before;
+        if (const auto& other{slots[1 - start.slot]}) {
+            for (const FileEntry& file : other->files) {
+                if (!listed.contains(FileName(file))) before.insert(FileName(file));
+            }
+        }
         for (const std::string& name : names) {
-            if (IsCoinsFile(name) && !listed.contains(name)) files.Remove(name);
+            if (!IsCoinsFile(name) || listed.contains(name)) continue;
+            if (before.contains(name)) {
+                start.retired.push_back({.name = name, .table = nullptr, .generation = superblock.generation});
+            } else {
+                files.Remove(name);
+            }
         }
     });
     Assert(state == RecoverState::Open);
@@ -162,13 +193,21 @@ Engine::Engine(Files& files, const Options& options, Start&& start)
       m_slot{start.slot},
       m_entries{std::move(start.entries)},
       m_next_file{start.superblock.next_file},
-      m_durable{std::move(start.superblock)}
+      m_durable{std::move(start.superblock)},
+      m_retired{std::move(start.retired)},
+      m_link{std::make_shared<Link>()}
 {
+    Assert(m_options.tier_width >= 2 && m_options.merge_tasks >= 1);
+    m_link->Open(this);
     LOCK(m_mutex);
     ReplaceSet();
 }
 
-Engine::~Engine() = default;
+Engine::~Engine()
+{
+    m_closing = true;
+    m_link->Close();
+}
 
 std::shared_ptr<const FileSet> Engine::Set() const
 {
@@ -296,10 +335,7 @@ void Engine::Publish(const std::shared_ptr<const Table>& own, const std::optiona
                 if (own && entry.table != own) continue;
                 listing.push_back(entry.table.get());
             }
-            next.files.push_back({.number = entry.table->Number(),
-                                  .base = entry.base,
-                                  .partition = entry.base ? uint32_t(std::countr_zero(entry.live)) : 0,
-                                  .live = entry.base ? 0 : entry.live});
+            next.files.push_back(ListFile(entry.table->Number(), entry.base, entry.live));
         }
         // Nothing to say that the superblock on disk does not say.
         if (listing.empty() && next.best_block == m_durable.best_block && next.heads == m_durable.heads) return;
@@ -320,9 +356,379 @@ void Engine::Publish(const std::shared_ptr<const Table>& own, const std::optiona
     ReplaceSet();
 }
 
+uint64_t Engine::ListedDeltaBytes() const
+{
+    AssertLockHeld(m_mutex);
+    uint64_t bytes{0};
+    for (const Entry& entry : m_entries) {
+        if (entry.base || !entry.listed) continue;
+        for (const TableSection& section : entry.table->Sections()) {
+            if (entry.live >> section.info.partition & 1) bytes += entry.table->SectionSize(section);
+        }
+    }
+    return bytes;
+}
+
+void Engine::WaitForMerges()
+{
+    WAIT_LOCK(m_mutex, lock);
+    // Tasks that are at the runner will bring the listed deltas down, or end having found that
+    // nothing can: what is left then lies behind the files of a run in flight.
+    const auto go{[&]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return m_merge_error || m_tasks == 0 || ListedDeltaBytes() <= m_options.delta_cap; }};
+    if (!go()) {
+        const auto start{SteadyClock::now()};
+        ++m_waits;
+        m_merge_cv.wait(lock, go);
+        m_waited_micros += std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::now() - start).count();
+    }
+    if (m_merge_error) throw FileError{strprintf("coins database: a merge failed: %s", *m_merge_error)};
+}
+
+std::optional<Engine::MergePlan> Engine::PickMerge()
+{
+    AssertLockHeld(m_mutex);
+    //! A live section in the stack of its partition.
+    struct Part {
+        size_t entry;
+        uint64_t bytes;
+        bool listed;
+        bool base;
+    };
+    const std::vector<Entry>& entries{m_entries};
+    const uint64_t merging{m_merging};
+    //! The oldest first.
+    std::array<std::vector<Part>, PARTITIONS> stacks;
+    size_t deltas{0};
+    //! The oldest delta file a superblock lists.
+    std::optional<size_t> oldest;
+    uint64_t listed_bytes{0};
+    for (size_t i{0}; i < entries.size(); ++i) {
+        const Entry& entry{entries[i]};
+        if (!entry.base) {
+            ++deltas;
+            if (entry.listed && !oldest) oldest = i;
+        }
+        for (const TableSection& section : entry.table->Sections()) {
+            if (!(entry.live >> section.info.partition & 1)) continue;
+            const uint64_t bytes{entry.table->SectionSize(section)};
+            stacks[section.info.partition].push_back({i, bytes, entry.listed, entry.base});
+            if (entry.listed && !entry.base) listed_bytes += bytes;
+        }
+    }
+    const auto free{[&](uint32_t p) { return !(merging >> p & 1); }};
+    const auto plan{[&](uint32_t p, size_t first, size_t end) {
+        MergePlan merge{.partition = p, .inputs = {}, .to_base = first == 0};
+        for (size_t i{first}; i < end; ++i) merge.inputs.push_back(entries[stacks[p][i].entry].table);
+        return merge;
+    }};
+    //! The listed sections at the bottom of a stack, up to the first that a run in flight wrote:
+    //! what a new base can be made of. 0 if that is nothing, or the base alone.
+    const auto bottom{[&](uint32_t p) -> size_t {
+        const std::vector<Part>& stack{stacks[p]};
+        size_t n{0};
+        while (n < stack.size() && stack[n].listed) ++n;
+        return n == 1 && stack[0].base ? 0 : n;
+    }};
+
+    // What was asked for.
+    for (uint32_t p{0}; p < PARTITIONS; ++p) {
+        if (!(m_full >> p & 1) || !free(p)) continue;
+        if (const size_t n{bottom(p)}) return plan(p, 0, n);
+        m_full &= ~(uint64_t{1} << p);
+    }
+
+    // Past the ceiling the oldest delta file is to go: every partition it still has a section in
+    // is merged, with all the listed neighbours of that section.
+    if (deltas > m_options.file_ceiling && oldest) {
+        for (uint32_t p{0}; p < PARTITIONS; ++p) {
+            if (!(entries[*oldest].live >> p & 1) || !free(p)) continue;
+            const std::vector<Part>& stack{stacks[p]};
+            size_t at{0};
+            while (stack[at].entry != *oldest) ++at;
+            size_t first{at}, end{at + 1};
+            while (first > 0 && stack[first - 1].listed) --first;
+            while (end < stack.size() && stack[end].listed) ++end;
+            // Alone between sections of a run in flight, it would only move to a file of its own.
+            if (first == 0 || end - first >= 2) return plan(p, first, end);
+        }
+    }
+
+    // Over the cap: the partition with the most deltas to fold into its base.
+    if (listed_bytes > m_options.delta_cap) {
+        std::optional<uint32_t> most;
+        uint64_t most_bytes{0};
+        for (uint32_t p{0}; p < PARTITIONS; ++p) {
+            if (!free(p)) continue;
+            uint64_t bytes{0};
+            for (size_t i{0}; i < bottom(p); ++i) bytes += stacks[p][i].base ? 0 : stacks[p][i].bytes;
+            if (bytes > most_bytes) {
+                most = p;
+                most_bytes = bytes;
+            }
+        }
+        if (most) return plan(*most, 0, bottom(*most));
+    }
+
+    // By sizes.
+    for (uint32_t i{0}; i < PARTITIONS; ++i) {
+        const uint32_t p{(m_merge_next + i) % PARTITIONS};
+        if (!free(p)) continue;
+        const std::vector<Part>& stack{stacks[p]};
+        // The deltas above the base are a fraction of it: a new base.
+        if (const size_t n{bottom(p)}; n >= 2 && stack[0].base) {
+            uint64_t above{0};
+            for (size_t k{1}; k < n; ++k) above += stack[k].bytes;
+            if (above * 100 >= stack[0].bytes * m_options.rewrite_percent) return plan(p, 0, n);
+        }
+        // Delta sections that are neighbours and of similar size, from the newest down: an older
+        // one belongs to them while it is no larger than those above it together. The stack is
+        // then a few sections that each are larger than everything above them.
+        for (size_t top{stack.size()}; top-- > 0;) {
+            if (!stack[top].listed || stack[top].base) continue;
+            size_t first{top};
+            uint64_t sum{stack[top].bytes};
+            while (first > 0 && stack[first - 1].listed && !stack[first - 1].base && stack[first - 1].bytes <= sum) {
+                --first;
+                sum += stack[first].bytes;
+            }
+            if (top + 1 - first >= m_options.tier_width) return plan(p, first, top + 1);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<Engine::MergePlan> Engine::PlanMerge()
+{
+    AssertLockHeld(m_mutex);
+    std::optional<MergePlan> plan{PickMerge()};
+    if (plan) {
+        const uint64_t bit{uint64_t{1} << plan->partition};
+        m_merging |= bit;
+        m_full &= ~bit;
+        m_merge_next = (plan->partition + 1) % PARTITIONS;
+    }
+    return plan;
+}
+
+void Engine::RunMerge(const MergePlan& plan)
+{
+    const uint32_t partition{plan.partition};
+    const uint64_t bit{uint64_t{1} << partition};
+    const AtExit release{[&]() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex) {
+        LOCK(m_mutex);
+        m_merging &= ~bit;
+        m_merge_cv.notify_all();
+    }};
+    const auto is_input{[&](const Entry& entry) { return std::ranges::find(plan.inputs, entry.table) != plan.inputs.end(); }};
+
+    MergeState state{MergeState::Planned};
+    //! The newest first, as a lookup goes through them.
+    Stack sources;
+    uint64_t bytes_read{0};
+    for (auto input{plan.inputs.rbegin()}; input != plan.inputs.rend(); ++input) {
+        const TableSection* section{Assert((*input)->Section(partition))};
+        sources.push_back({*input, section});
+        bytes_read += (*input)->SectionSize(*section);
+    }
+
+    //! Null if nothing is left of the inputs: every record was an erasure, and the output a base.
+    std::shared_ptr<const Table> output;
+    bool given_up{false};
+    Step(MERGE_TABLE, state, MergeStep::Write, [&] {
+        const uint64_t number{WITH_LOCK(m_mutex, return m_next_file++)};
+        std::optional<TableWriter> writer;
+        StackMerge merge{sources};
+        Record record;
+        for (uint64_t n{0}; merge.Next(record); ++n) {
+            if ((n & 0x3ff) == 0 && m_closing) {
+                given_up = true;
+                return;
+            }
+            // Below a base there is nothing an erasure could hide.
+            if (record.kind == Kind::Erased && plan.to_base) continue;
+            if (!writer) {
+                // A base has no filter: it is the last section asked, and nearly always holds the key.
+                writer.emplace(m_files, plan.to_base ? BaseFileName(partition, number) : DeltaFileName(number), number, m_params,
+                               plan.to_base ? 0 : m_options.filter_bits);
+                writer->StartSection(partition);
+            }
+            if (record.kind == Kind::Erased) {
+                writer->AddErased(record.key);
+            } else {
+                writer->Add(record.key, record.value);
+            }
+        }
+        if (writer) output = writer->Finish();
+    });
+    if (given_up) return;
+
+    {
+        LOCK(m_publish_mutex);
+        if (m_closing) return;
+        Superblock next;
+        {
+            LOCK(m_mutex);
+            next = m_durable;
+            next.files.clear();
+            for (const Entry& entry : m_entries) {
+                const bool input{is_input(entry)};
+                // The inputs are what they were when the merge was planned: listed, and live in this partition.
+                Assert(!input || (entry.listed && (entry.live & bit)));
+                const uint64_t live{input ? entry.live & ~bit : entry.live};
+                if (entry.listed && live) next.files.push_back(ListFile(entry.table->Number(), entry.base, live));
+                // The output takes the place of the newest input.
+                if (output && entry.table == plan.inputs.back()) next.files.push_back(ListFile(output->Number(), plan.to_base, bit));
+            }
+            ++next.generation;
+            next.next_file = m_next_file;
+        }
+        Step(MERGE_TABLE, state, MergeStep::SyncNames, [&] {
+            if (output) m_files.SyncDirectory();
+        });
+        const int slot{1 - m_slot};
+        Step(MERGE_TABLE, state, MergeStep::WriteSuperblock, [&] { WriteSlot(m_files, slot, next); });
+
+        LOCK(m_mutex);
+        std::vector<Entry> entries;
+        entries.reserve(m_entries.size() + 1);
+        for (Entry& entry : m_entries) {
+            const bool newest{entry.table == plan.inputs.back()};
+            if (is_input(entry)) entry.live &= ~bit;
+            if (entry.live) {
+                entries.push_back(std::move(entry));
+            } else {
+                m_retired.push_back({.name = entry.table->Name(), .table = std::move(entry.table), .generation = next.generation});
+            }
+            if (newest && output) entries.push_back({.table = output, .base = plan.to_base, .live = bit, .listed = true});
+        }
+        m_entries = std::move(entries);
+        m_durable = std::move(next);
+        m_slot = slot;
+        ++m_merges;
+        m_base_merges += plan.to_base;
+        m_merge_bytes_read += bytes_read;
+        if (output) m_merge_bytes_written += output->Size();
+        ReplaceSet();
+        m_merge_cv.notify_all();
+    }
+    Step(MERGE_TABLE, state, MergeStep::Retire, [&] { Retire(); });
+    Assert(state == MergeState::Done);
+}
+
+bool Engine::Removable(const Retired& retired) const
+{
+    AssertLockHeld(m_mutex);
+    // Both slots hold a superblock that does not list the file once one was written after the
+    // first that did not. The pointer here being the only one, no reader has the file in a set,
+    // and none can get it any more.
+    return m_durable.generation > retired.generation && retired.table.use_count() <= 1;
+}
+
+bool Engine::HasRemovable() const
+{
+    AssertLockHeld(m_mutex);
+    return std::ranges::any_of(m_retired, [&](const Retired& retired) EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return Removable(retired); });
+}
+
+void Engine::Retire()
+{
+    std::vector<Retired> gone;
+    {
+        LOCK(m_mutex);
+        std::vector<Retired> stay;
+        for (Retired& retired : m_retired) {
+            const bool removable{Removable(retired)};
+            (removable ? gone : stay).push_back(std::move(retired));
+        }
+        m_retired = std::move(stay);
+    }
+    if (gone.empty()) return;
+    for (Retired& retired : gone) {
+        Step(RETIRE_TABLE, retired.state, RetireStep::Release, [&] { retired.table.reset(); });
+        Step(RETIRE_TABLE, retired.state, RetireStep::Remove, [&] { m_files.Remove(retired.name); });
+    }
+    LOCK(m_mutex);
+    m_files_removed += gone.size();
+}
+
+bool Engine::MergeOne()
+{
+    const std::optional<MergePlan> plan{WITH_LOCK(m_mutex, return PlanMerge())};
+    if (plan) {
+        RunMerge(*plan);
+    } else {
+        Retire();
+    }
+    return plan.has_value();
+}
+
+void Engine::RequestFullMerge()
+{
+    WITH_LOCK(m_mutex, m_full = ~uint64_t{0});
+    Schedule();
+}
+
+void Engine::Schedule()
+{
+    if (!m_options.runner) return;
+    while (true) {
+        {
+            LOCK(m_mutex);
+            if (m_closing || m_merge_error || m_tasks >= m_options.merge_tasks || (!PickMerge() && !HasRemovable())) return;
+            ++m_tasks;
+        }
+        m_options.runner->Run([link = m_link] {
+            Engine* const engine{link->Enter()};
+            if (!engine) return;
+            const AtExit leave{[&] { link->Leave(); }};
+            engine->Work();
+        });
+    }
+}
+
+void Engine::Work()
+{
+    //! Whether this task is still one of m_tasks.
+    bool counted{true};
+    const AtExit leave{[&]() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex) {
+        if (!counted) return;
+        LOCK(m_mutex);
+        --m_tasks;
+        m_merge_cv.notify_all();
+    }};
+    try {
+        while (true) {
+            std::optional<MergePlan> plan;
+            {
+                LOCK(m_mutex);
+                if (!m_closing && !m_merge_error) plan = PlanMerge();
+            }
+            if (plan) {
+                RunMerge(*plan);
+                // Another partition may be due as well, for another task.
+                Schedule();
+                continue;
+            }
+            if (!m_closing) Retire();
+            LOCK(m_mutex);
+            // Found and counted under one lock: a write call that brings work after this hands out a task for it.
+            if (m_closing || m_merge_error || (!PickMerge() && !HasRemovable())) {
+                --m_tasks;
+                counted = false;
+                m_merge_cv.notify_all();
+                return;
+            }
+        }
+    } catch (const std::runtime_error& e) {
+        LOCK(m_mutex);
+        if (!m_merge_error) m_merge_error = e.what();
+    }
+}
+
 void Engine::WriteRun(std::span<const Change> changes, Bytes values, const uint256& new_head, const uint256& old_head, bool final)
 {
     if (!changes.empty()) {
+        WaitForMerges();
         auto table{WriteDelta(changes, values)};
         LOCK(m_mutex);
         m_entries.push_back({.table = std::move(table), .base = false, .live = 0, .listed = false});
@@ -331,12 +737,15 @@ void Engine::WriteRun(std::span<const Change> changes, Bytes values, const uint2
     }
     if (!final && !changes.empty()) return;
     Publish(nullptr, final ? Heads{.best_block = new_head, .heads = {}} : Heads{.best_block = {}, .heads = {new_head, old_head}});
+    Schedule();
 }
 
 void Engine::WriteCoins(std::span<const Change> changes, Bytes values)
 {
     if (changes.empty()) return;
+    WaitForMerges();
     Publish(WriteDelta(changes, values), std::nullopt);
+    Schedule();
 }
 
 Stats Engine::GetStats() const
@@ -356,6 +765,15 @@ Stats Engine::GetStats() const
     stats.bytes_written = m_bytes_written;
     stats.publishes = m_publishes;
     stats.generation = m_durable.generation;
+    stats.listed_delta_bytes = ListedDeltaBytes();
+    stats.merges = m_merges;
+    stats.base_merges = m_base_merges;
+    stats.merge_bytes_read = m_merge_bytes_read;
+    stats.merge_bytes_written = m_merge_bytes_written;
+    stats.retired_files = m_retired.size();
+    stats.files_removed = m_files_removed;
+    stats.waits = m_waits;
+    stats.waited_micros = m_waited_micros;
     for (const Entry& entry : m_entries) {
         ++(entry.base ? stats.base_files : stats.delta_files);
         (entry.base ? stats.base_bytes : stats.delta_bytes) += entry.table->Size();

@@ -56,6 +56,10 @@ inline constexpr auto PUBLISH_TABLE{util::MakeTransitionTable<PublishState, Publ
  * - only once they all hold, every file of coins the chosen superblock does not list is removed
  *   (Clean): what a run that did not publish left, what a merge that did not commit left, and what
  *   was retired and not yet removed. An open that fails has removed nothing.
+ *
+ * A file that only the superblock of the other slot lists is kept as well: that superblock is what
+ * the database falls back to if the chosen one is ever unreadable. Such a file is retired again,
+ * and goes with the next superblock written.
  */
 enum class RecoverState {
     Start,
@@ -79,6 +83,72 @@ inline constexpr auto RECOVER_TABLE{util::MakeTransitionTable<RecoverState, Reco
     {RecoverState::SlotsRead, RecoverStep::Create, RecoverState::Chosen},
     {RecoverState::Chosen, RecoverStep::OpenFiles, RecoverState::Checked},
     {RecoverState::Checked, RecoverStep::Clean, RecoverState::Open},
+})};
+
+/**
+ * One merge: sections of one partition, all of them listed by the superblock on disk, written
+ * again as one section of a new file.
+ *
+ *   Planned --Write--> Written --SyncNames--> NamesSynced --WriteSuperblock--> Listed --Retire--> Done
+ *
+ * - the output is written and synced beside the files it will replace, which stay what readers
+ *   and the disk use (Write);
+ * - its name is made durable (SyncNames) before the superblock that lists it in place of its
+ *   inputs is written (WriteSuperblock); that superblock changes nothing else: the files of a run
+ *   in flight stay unlisted in it, and the heads stay those of the last publish;
+ * - only when it is the database (Listed) do readers get the output, and only then an input that
+ *   has no live section left enters retirement (Retire).
+ *
+ * A merge that stops before Listed has changed nothing: its output is an unlisted file.
+ */
+enum class MergeState {
+    Planned,
+    Written,
+    NamesSynced,
+    Listed,
+    Done,
+};
+
+enum class MergeStep {
+    Write,
+    SyncNames,
+    WriteSuperblock,
+    Retire,
+};
+
+inline constexpr auto MERGE_TABLE{util::MakeTransitionTable<MergeState, MergeStep>({
+    {MergeState::Planned, MergeStep::Write, MergeState::Written},
+    {MergeState::Written, MergeStep::SyncNames, MergeState::NamesSynced},
+    {MergeState::NamesSynced, MergeStep::WriteSuperblock, MergeState::Listed},
+    {MergeState::Listed, MergeStep::Retire, MergeState::Done},
+})};
+
+/**
+ * The end of a file whose sections were all merged away.
+ *
+ *   Unlisted --Release--> Released --Remove--> Removed
+ *
+ * - the file is Unlisted from the superblock that is the first not to list it. It stays on disk
+ *   while the superblock in either slot lists it, so that the superblock before the newest can
+ *   still be opened, and while a reader holds a set that names it;
+ * - Release is taken when neither is the case any more, and nothing can name the file again;
+ * - only then it is removed. Nothing but this machine removes a file of an open database, and it
+ *   is stepped by merges, never by the end of a reader.
+ */
+enum class RetireState {
+    Unlisted,
+    Released,
+    Removed,
+};
+
+enum class RetireStep {
+    Release,
+    Remove,
+};
+
+inline constexpr auto RETIRE_TABLE{util::MakeTransitionTable<RetireState, RetireStep>({
+    {RetireState::Unlisted, RetireStep::Release, RetireState::Released},
+    {RetireState::Released, RetireStep::Remove, RetireState::Removed},
 })};
 } // namespace coinsdb
 
