@@ -42,6 +42,7 @@ add_executable(test_bitcoin
   coins_entry_machine_tests.cpp
   coins_tests.cpp
   connect_machine_tests.cpp
+  coinsdb_engine_tests.cpp
   coinsdb_files_tests.cpp
   coinsdb_format_tests.cpp
   coinsdb_reader_tests.cpp

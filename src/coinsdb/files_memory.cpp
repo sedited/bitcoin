@@ -155,7 +155,7 @@ bool MemoryFiles::PowerIsCut() const
     return m_power_cut;
 }
 
-void MemoryFiles::Restart(Loss loss)
+void MemoryFiles::Restart(Loss loss, uint32_t torn_sixteenths)
 {
     LOCK(m_mutex);
     switch (loss) {
@@ -167,12 +167,13 @@ void MemoryFiles::Restart(Loss loss)
         break;
     case Loss::Torn:
         if (m_torn) {
-            // The first half of the write, then a quarter of something else.
+            // The head of the write, then up to a quarter of it of something else.
             std::vector<std::byte>& data{m_torn->data};
             data.resize(m_torn_from);
-            const size_t written{m_torn_bytes.size() / 2};
+            const size_t size{m_torn_bytes.size()};
+            const size_t written{size * std::min<size_t>(torn_sixteenths, 16) / 16};
             data.insert(data.end(), m_torn_bytes.begin(), m_torn_bytes.begin() + written);
-            for (size_t i{written}; i < written + m_torn_bytes.size() / 4; ++i) data.push_back(~m_torn_bytes[i]);
+            for (size_t i{written}; i < std::min(size, written + size / 4); ++i) data.push_back(~m_torn_bytes[i]);
         }
         break;
     }

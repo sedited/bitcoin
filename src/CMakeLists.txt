@@ -195,6 +195,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   bip324.cpp
   blockencodings.cpp
   blockfilter.cpp
+  coinsdb/engine.cpp
   coinsdb/files_memory.cpp
   coinsdb/files_node.cpp
   coinsdb/format.cpp

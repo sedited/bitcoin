@@ -66,7 +66,8 @@ public:
     void CutPowerAt(uint64_t operations) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     bool PowerIsCut() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     //! Turn the power back on, with the disk as `loss` leaves it. Files open before are not to be used.
-    void Restart(Loss loss) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    //! Of a torn append, `torn_sixteenths` sixteenths were written.
+    void Restart(Loss loss, uint32_t torn_sixteenths = 8) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     //! Change one byte of a file, as a disk that returns something else than was written.
     void Damage(const std::string& name, uint64_t offset) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
