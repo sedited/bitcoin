@@ -26,10 +26,15 @@ class COutPoint;
 class CoinsDbBackend;
 class uint256;
 
+//! The write calls of one run that a coins database of pages asks its writer to keep to where the run has
+//! workers (CCoinsViewDB::RunCalls()): each is a delta file, open and not merged until the run has ended.
+inline constexpr uint32_t COINSDB_RUN_CALLS{320};
 //! The most file descriptors a coins database of pages has a use for: one for each of its 64 base files,
-//! its delta files up to the count it merges them down to at the most (512), and 192 for the delta files
-//! of a run that has not ended and the files its merges write.
-inline constexpr int COINSDB_WANTED_FDS{768};
+//! its delta files up to the count it merges them down to at the most (512), 384 for the delta files of
+//! a run that has not ended (COINSDB_RUN_CALLS and one more for each of the 64 parts, whose end may end a
+//! chunk) and 64 for the files its merges write. A run of one worker and more chunks than that, a cache
+//! of some 16 GiB, has the files of its chunks, as it has without workers.
+inline constexpr int COINSDB_WANTED_FDS{1024};
 
 //! User-controlled performance and debug options.
 struct CoinsViewOptions {
@@ -94,6 +99,12 @@ public:
     //! keys of that hash. A cache above that divides its coins by the same bits (CoinsStore::ShardIndex())
     //! hands the database changes of few parts with each of its own.
     std::optional<std::pair<uint64_t, uint64_t>> ShardSalt() const;
+    //! How many those parts are, or 0 without them. A write call puts its changes into a file of its own, part by
+    //! part: calls go on side by side, and a part has as many pieces to merge as calls brought changes of it.
+    uint32_t ShardParts() const;
+    //! The write calls of one run that a database of parts has room for (the files of a run stay open and
+    //! are not merged until it has ended), or 0 for any number.
+    uint32_t RunCalls() const;
 };
 
 #endif // BITCOIN_TXDB_H

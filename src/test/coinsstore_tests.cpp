@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <functional>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <future>
 #include <limits>
 #include <map>
@@ -2714,6 +2716,231 @@ BOOST_AUTO_TEST_CASE(shards_by_the_hash_of_the_database)
     }
     BOOST_CHECK_EQUAL(count, expected.size());
     store.SanityCheck();
+}
+
+//! Holds the first write with changes until a second thread has come with one, and notes the threads that write
+//! and the outpoints of every write.
+class MeetingBase final : public CCoinsViewBacked
+{
+public:
+    using CCoinsViewBacked::CCoinsViewBacked;
+    Mutex m_mutex;
+    std::condition_variable m_cv;
+    std::set<std::thread::id> m_threads GUARDED_BY(m_mutex);
+    std::vector<std::vector<COutPoint>> m_written GUARDED_BY(m_mutex);
+    void WriteRun(const std::vector<CoinWrite>& writes, const uint256& new_head, const uint256& old_head, bool final) override EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    {
+        if (!writes.empty()) {
+            WAIT_LOCK(m_mutex, lock);
+            m_threads.insert(std::this_thread::get_id());
+            m_written.emplace_back();
+            for (const CoinWrite& write : writes) m_written.back().push_back(write.outpoint);
+            m_cv.notify_all();
+            // Not for good: a run written by one thread fails the test rather than hang it.
+            m_cv.wait_for(lock, std::chrono::minutes{1}, [&]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return m_threads.size() > 1; });
+        }
+        CCoinsViewBacked::WriteRun(writes, new_head, old_head, final);
+    }
+};
+
+//! Over a database of parts whose write calls go on side by side, a run of several chunks has workers, a range
+//! of the parts each, that write at once: the first chunk is held here until another thread has come with one.
+//! The run's counts and the database are those of a run written by one thread, and so they are after a forced
+//! sync, a final run with workers. With chunks of a few shards a part comes in several writes; with chunks of
+//! several parts each part comes in one.
+BOOST_AUTO_TEST_CASE(run_of_several_chunks_has_workers)
+{
+    if (std::thread::hardware_concurrency() < 2) return; // one core: the run has one worker and no helpers
+    for (const uint64_t batch : {4000, 60000}) {
+        CCoinsViewDB db{MemoryDb("store"), {.leveldb = false}};
+        MeetingBase base{&db};
+        CoinsStore store{&base, 256, /*deterministic=*/false, db.ShardSalt()};
+        BOOST_REQUIRE_EQUAL(db.ShardParts(), 64U);
+        store.SetBaseWrites(batch, /*concurrent=*/true, db.ShardParts());
+        store.SetFlushHelpers(FlushHelpers());
+        const auto hash{[](int height) { return uint256{static_cast<uint8_t>(height)}; }};
+        std::map<COutPoint, Coin> expected;
+        const auto add{[&](int height, int count) {
+            store.SetBestBlock(hash(height), height);
+            for (int i{0}; i < count; ++i) {
+                const COutPoint outpoint{Txid::FromUint256(m_rng.rand256()), uint32_t(i % 3)};
+                Coin coin{RandomCoin(m_rng, height)};
+                expected[outpoint] = coin;
+                store.AddCoin(outpoint, std::move(coin), false);
+            }
+        }};
+        add(1, 3000);
+        add(2, 1000);
+
+        auto run{store.BeginWriteOut(/*bound_height=*/1, /*head_height=*/2, hash(2), /*final=*/false)};
+        BOOST_REQUIRE(run);
+        store.StreamWriteOut(*run, hash, batch);
+        store.CommitWriteOut(*run);
+        BOOST_CHECK_GT(WITH_LOCK(base.m_mutex, return base.m_threads.size()), 1U);
+        {
+            //! The writes that brought changes of a part.
+            std::map<size_t, std::set<size_t>> writes_of;
+            LOCK(base.m_mutex);
+            for (size_t i{0}; i < base.m_written.size(); ++i) {
+                for (const COutPoint& outpoint : base.m_written[i]) writes_of[store.ShardIndex(outpoint) / 4].insert(i);
+            }
+            const size_t most{std::ranges::max_element(writes_of, {}, [](const auto& part) { return part.second.size(); })->second.size()};
+            if (batch == 4000) {
+                BOOST_CHECK_GT(most, 1U);
+            } else {
+                BOOST_CHECK_EQUAL(most, 1U);
+                BOOST_CHECK_GT(base.m_written.size(), 2U);
+            }
+        }
+        BOOST_CHECK_EQUAL(run->count, 3000U);
+        BOOST_CHECK_EQUAL(run->settled_height, 1);
+        BOOST_CHECK((db.GetHeadBlocks() == std::vector<uint256>{hash(2), hash(1)}));
+        // The database holds the coins of the bound's height and none above it.
+        for (const auto& [outpoint, coin] : expected) {
+            const std::optional<Coin> found{db.PeekCoin(outpoint)};
+            BOOST_REQUIRE_EQUAL(found.has_value(), coin.nHeight == 1);
+            if (found) BOOST_CHECK_MESSAGE(Same(*found, coin), "mismatch at " << outpoint.ToString());
+        }
+        BOOST_CHECK_EQUAL(store.GetDirtyCount(), 1000U);
+        store.SanityCheck();
+
+        store.SetBestBlock(hash(3), 3);
+        std::vector<COutPoint> spent;
+        for (auto it{expected.begin()}; it != expected.end();) {
+            if (m_rng.randrange(3) == 0) {
+                BOOST_CHECK(store.SpendCoin(it->first));
+                spent.push_back(it->first);
+                it = expected.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        store.Sync();
+        BOOST_CHECK(db.GetBestBlock() == hash(3));
+        BOOST_CHECK(db.GetHeadBlocks().empty());
+        for (const auto& [outpoint, coin] : expected) {
+            const std::optional<Coin> found{db.PeekCoin(outpoint)};
+            BOOST_REQUIRE(found);
+            BOOST_CHECK_MESSAGE(Same(*found, coin), "mismatch at " << outpoint.ToString());
+        }
+        for (const COutPoint& outpoint : spent) BOOST_CHECK(!db.PeekCoin(outpoint));
+        BOOST_CHECK_EQUAL(store.GetDirtyCount(), 0U);
+        store.SanityCheck();
+    }
+}
+
+//! Notes the threads that write and counts the writes with changes.
+class NotingBase final : public CCoinsViewBacked
+{
+public:
+    using CCoinsViewBacked::CCoinsViewBacked;
+    Mutex m_mutex;
+    std::set<std::thread::id> m_threads GUARDED_BY(m_mutex);
+    size_t m_writes GUARDED_BY(m_mutex){0};
+    void WriteRun(const std::vector<CoinWrite>& writes, const uint256& new_head, const uint256& old_head, bool final) override EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+    {
+        if (!writes.empty()) {
+            LOCK(m_mutex);
+            m_threads.insert(std::this_thread::get_id());
+            ++m_writes;
+        }
+        CCoinsViewBacked::WriteRun(writes, new_head, old_head, final);
+    }
+};
+
+//! A base of parts states the write calls of one run it has room for. A run that would make more of them
+//! with its workers has fewer: here one, the calling thread, whose calls are those of its chunks and of the
+//! parts that end one. The same run over a base with room for any number has more calls, a worker's chunks
+//! being a share of one.
+BOOST_AUTO_TEST_CASE(run_keeps_to_the_calls_the_base_has_room_for)
+{
+    static constexpr uint64_t BATCH{4000};
+    static constexpr uint32_t RUN_CALLS{64};
+    //! The writes with changes of the run, and whether the calling thread alone made them.
+    const auto run_writes{[&](uint32_t run_calls) {
+        CCoinsViewDB db{MemoryDb("store"), {.leveldb = false}};
+        NotingBase base{&db};
+        CoinsStore store{&base, 256, /*deterministic=*/false, db.ShardSalt()};
+        store.SetBaseWrites(BATCH, /*concurrent=*/true, db.ShardParts(), run_calls);
+        store.SetFlushHelpers(FlushHelpers());
+        const auto hash{[](int height) { return uint256{static_cast<uint8_t>(height)}; }};
+        std::map<COutPoint, Coin> expected;
+        store.SetBestBlock(hash(1), 1);
+        for (int i{0}; i < 3000; ++i) {
+            const COutPoint outpoint{Txid::FromUint256(m_rng.rand256()), uint32_t(i % 3)};
+            Coin coin{RandomCoin(m_rng, 1)};
+            expected[outpoint] = coin;
+            store.AddCoin(outpoint, std::move(coin), false);
+        }
+        auto run{store.BeginWriteOut(/*bound_height=*/1, /*head_height=*/1, hash(1), /*final=*/false)};
+        BOOST_REQUIRE(run);
+        store.StreamWriteOut(*run, hash, BATCH);
+        store.CommitWriteOut(*run);
+        BOOST_CHECK_EQUAL(run->count, 3000U);
+        for (const auto& [outpoint, coin] : expected) {
+            const std::optional<Coin> found{db.PeekCoin(outpoint)};
+            BOOST_REQUIRE(found);
+            BOOST_CHECK_MESSAGE(Same(*found, coin), "mismatch at " << outpoint.ToString());
+        }
+        store.SanityCheck();
+        LOCK(base.m_mutex);
+        return std::pair{base.m_writes, base.m_threads == std::set<std::thread::id>{std::this_thread::get_id()}};
+    }};
+    // 3000 changes of 38 bytes at least are 28 chunks of 4000 bytes: twice that with one worker is within
+    // the room, with two it is not.
+    const auto [bounded, alone]{run_writes(RUN_CALLS)};
+    BOOST_CHECK(alone);
+    BOOST_CHECK_LE(bounded, RUN_CALLS + 64 + 1);
+    if (std::thread::hardware_concurrency() < 2) return; // one core: a run has one worker in any case
+    const auto [unbounded, unbounded_alone]{run_writes(0)};
+    BOOST_CHECK_GT(unbounded, bounded);
+}
+
+//! A base whose n-th write fails, counted from one over the threads that write; it notes a write without changes.
+class FailingAtAnyBase final : public CCoinsViewBacked
+{
+public:
+    using CCoinsViewBacked::CCoinsViewBacked;
+    std::atomic<int> m_calls{0};
+    std::atomic<bool> m_closed{false};
+    int m_fail_at{0};
+    void WriteRun(const std::vector<CoinWrite>& writes, const uint256& new_head, const uint256& old_head, bool final) override
+    {
+        if (writes.empty()) m_closed = true;
+        if (++m_calls == m_fail_at) throw std::runtime_error{"the write failed"};
+        CCoinsViewBacked::WriteRun(writes, new_head, old_head, final);
+    }
+};
+
+//! A write of one worker that fails ends the run: it is thrown once every worker is through, none of them
+//! writing after that, the run's marker is not closed, and nothing is written again.
+BOOST_AUTO_TEST_CASE(run_worker_whose_write_fails_ends_the_run)
+{
+    static constexpr uint64_t BATCH{4000};
+    CCoinsViewDB db{MemoryDb("store"), {.leveldb = false}};
+    FailingAtAnyBase base{&db};
+    base.m_fail_at = 2;
+    auto pool{FlushHelpers()};
+    CoinsStore store{&base, 256, /*deterministic=*/false, db.ShardSalt()};
+    store.SetBaseWrites(BATCH, /*concurrent=*/true, db.ShardParts());
+    store.SetFlushHelpers(pool);
+    store.SetBestBlock(uint256::ONE, 1);
+    for (int i{0}; i < 3000; ++i) store.AddCoin(COutPoint{Txid::FromUint256(m_rng.rand256()), 0}, RandomCoin(m_rng, 1), false);
+
+    auto run{store.BeginWriteOut(/*bound_height=*/1, /*head_height=*/1, uint256::ONE, /*final=*/false)};
+    BOOST_REQUIRE(run);
+    BOOST_CHECK_THROW(store.StreamWriteOut(*run, [](int) { return uint256::ONE; }, BATCH), std::runtime_error);
+    const int calls{base.m_calls.load()};
+    BOOST_CHECK_GE(calls, 2);
+    // The tasks of the pool have run or found their ranges taken: no write comes after the throw.
+    pool->Stop();
+    BOOST_CHECK_EQUAL(base.m_calls.load(), calls);
+    BOOST_CHECK(!base.m_closed.load());
+    store.AbandonWriteOut();
+    BOOST_CHECK(store.FlushFailed());
+    BOOST_CHECK(db.GetBestBlock().IsNull());
+    BOOST_CHECK_THROW(store.Sync(), std::runtime_error);
+    BOOST_CHECK_EQUAL(base.m_calls.load(), calls);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

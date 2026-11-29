@@ -323,14 +323,24 @@ public:
      * a few batches to a base that allows it has up to four workers, a range of the shards each,
      * collecting and serializing its next batch while the database is busy with another's: the calling
      * thread and tasks of the pool given to SetFlushHelpers().
+     *
+     * `run_parts`: set for a base that keeps the coins in that many parts, consecutive ranges of the shards
+     * (CCoinsViewDB::ShardParts()), and whose write calls go on side by side, none waiting for another's:
+     * the coins database of pages writes a file of its own in each, where LevelDB takes one batch at a
+     * time. A run then has workers as well, and its chunks end with a part (StreamWriteOut()).
+     *
+     * `run_calls`: the write calls of one run that such a base has room for (CCoinsViewDB::RunCalls()), 0
+     * for any number. A run that would make more of them with its workers has fewer workers.
      */
-    void SetBaseWrites(uint64_t batch_bytes, bool concurrent)
+    void SetBaseWrites(uint64_t batch_bytes, bool concurrent, uint32_t run_parts = 0, uint32_t run_calls = 0)
     {
         m_batch_bytes = batch_bytes;
         m_base_concurrent = concurrent;
+        m_run_parts = concurrent ? run_parts : 0;
+        m_run_calls = run_calls;
     }
-    //! The pool a flush's further workers run on, as tasks (the node's connect pool). Without one, the
-    //! calling thread writes every range, one after the other.
+    //! The pool the further workers of a flush or a run are tasks of (the node's connect pool). Without
+    //! one, the calling thread writes every range, one after the other.
     void SetFlushHelpers(std::shared_ptr<ThreadPool> pool) { m_flush_helpers = std::move(pool); }
     void Uncache(const COutPoint& outpoint) override;
     unsigned int GetCacheSize() const override;
@@ -466,13 +476,21 @@ public:
      * is outstanding, and a collected entry is never erased before its chunk settles, which is what keeps
      * the pointers good.
      *
+     * Over a base of parts whose write calls go on side by side (SetBaseWrites()) a run of several chunks
+     * has up to four workers, a range of the parts each, which collect, write and settle chunks of their
+     * own at once: the calling thread and tasks of the pool given to SetFlushHelpers(). A chunk is then
+     * outstanding for each of them, of a size that is `batch_bytes` between them: the memory beyond the
+     * tier is that of one chunk still. A chunk that is half full ends where a part's shards end: a part
+     * smaller than that is written by one call of the run, and is one piece for the base to merge.
+     *
      * The last write closes the marker: a final run replaces it by the best block; any other rewrites
      * it to (new_head, settled head), the pair the next run starts from, so that the marker on disk
      * never names an old head below what the tier counts as written. `block_at` names the block at a
      * height on new_head's chain (not needed for a final run).
      *
-     * Takes shard locks and touches nothing else of the tier, so it may run on another thread than the
-     * owner's. Throws what the base's WriteRun() throws; the run is then abandoned (AbandonWriteOut()).
+     * Takes shard locks and touches nothing else of the tier but its counts, so it may run on another
+     * thread than the owner's. Throws what the base's WriteRun() throws, once every worker is through; the
+     * run is then abandoned (AbandonWriteOut()).
      */
     void StreamWriteOut(WriteOutRun& run, const std::function<uint256(int)>& block_at, uint64_t batch_bytes = DEFAULT_DB_CACHE_BATCH);
     //! Coins a disconnect restored that the database may never have held (see DisconnectTip()): the next
@@ -1046,11 +1064,14 @@ private:
     //! The same for events that leave the coin spent or unspent as it was.
     static void Transit(Entry& entry, Event event, int height) { Transit(entry, StateOf(entry), event, height); }
     static void Transit(Entry& entry, Event event) { Transit(entry, StateOf(entry), event); }
-    //! Collect the shard's dirty entries at or below the run's bound into `writes` and `nodes` until
-    //! `size`, about what the collected changes come to in a database batch, reaches `limit`; note the
+    struct RunWorker;
+    //! Collect the shard's dirty entries at or below the run's bound into the worker's chunk until its
+    //! size, about what the collected changes come to in a database batch, reaches `limit`; note the
     //! oldest change height left behind. Of a coin above the bound that was made over an erase the database
     //! is owed (Entry::owed), the erase is written.
-    void CollectChunk(Shard& shard, WriteOutRun& run, uint64_t limit, uint64_t& size, std::vector<CoinWrite>& writes, std::vector<Node*>& nodes) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    void CollectChunk(Shard& shard, const WriteOutRun& run, uint64_t limit, RunWorker& worker) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! A run's worker: collects, writes and settles chunks of its shards, from the highest down.
+    void StreamShards(const WriteOutRun& run, uint64_t limit, size_t group, std::atomic<bool>& failed, RunWorker& worker);
     //! A collected entry's value is in the database: clean (erased when spent), unless changed since.
     void SettleNode(Shard& shard, Node& node) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     //! What a lookup has of an entry it found, with the shard held: a copy of the coin, if there is one.
@@ -1078,6 +1099,13 @@ private:
     Map::iterator ShrinkDetached(Shard& shard, Map::iterator it) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     //! A detached entry in a spent cell moves into a cell, for a coin to be written into it.
     Map::iterator GrowDetached(Shard& shard, Map::iterator it) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    /**
+     * Run `work(i, start_others)` for every range i below `count`, and return when all are through. The
+     * highest range is run first, by the calling thread, with a function that hands the other ranges to
+     * the helpers' pool (SetFlushHelpers()); the calling thread runs those no task of the pool has taken
+     * up by the time its own are done, and those that were never handed out.
+     */
+    void RunRanges(size_t count, const std::function<void(size_t, const std::function<void()>&)>& work) noexcept;
     struct Wipe;
     struct WipeWorker;
     //! A flush's worker: takes its shards from the highest down, and writes what it took out of them.
@@ -1136,6 +1164,8 @@ private:
     //! See SetBaseWrites().
     uint64_t m_batch_bytes{DEFAULT_DB_CACHE_BATCH};
     bool m_base_concurrent{false};
+    uint32_t m_run_parts{0};
+    uint32_t m_run_calls{0};
     //! See SetFlushHelpers().
     std::shared_ptr<ThreadPool> m_flush_helpers;
 };

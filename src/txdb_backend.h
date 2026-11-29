@@ -43,6 +43,10 @@ public:
     //! Set by a database that keeps the coins in parts by the leading bits of a SipHash of the txid:
     //! the keys of that hash.
     virtual std::optional<std::pair<uint64_t, uint64_t>> ShardSalt() const { return std::nullopt; }
+    //! How many those parts are, each written to on its own; 0 without them.
+    virtual uint32_t ShardParts() const { return 0; }
+    //! The write calls of one run that a database of parts has room for; 0 for any number.
+    virtual uint32_t RunCalls() const { return 0; }
 };
 
 //! The coins as keys of a LevelDB database.

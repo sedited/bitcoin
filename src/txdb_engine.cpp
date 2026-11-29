@@ -284,6 +284,8 @@ public:
         const coinsdb::Salt salt{m_engine->Params().salt};
         return std::pair{salt.k0, salt.k1};
     }
+    uint32_t ShardParts() const override { return coinsdb::PARTITIONS; }
+    uint32_t RunCalls() const override { return COINSDB_RUN_CALLS; }
 };
 
 EngineCoins::EngineCoins(const DBParams& db_params, const CoinsViewOptions& options)

@@ -218,6 +218,8 @@ bool CCoinsViewDB::NeedsUpgrade() { return m_backend->NeedsUpgrade(); }
 size_t CCoinsViewDB::EstimateSize() const { return m_backend->EstimateSize(); }
 std::optional<std::string> CCoinsViewDB::GetDBProperty(const std::string& property) { return m_backend->GetProperty(property); }
 std::optional<std::pair<uint64_t, uint64_t>> CCoinsViewDB::ShardSalt() const { return m_backend->ShardSalt(); }
+uint32_t CCoinsViewDB::ShardParts() const { return m_backend->ShardParts(); }
+uint32_t CCoinsViewDB::RunCalls() const { return m_backend->RunCalls(); }
 
 bool LevelDbCoins::HaveCoin(const COutPoint& outpoint) const
 {

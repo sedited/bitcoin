@@ -866,7 +866,86 @@ static void SortWrites(std::vector<CoinWrite>& writes, size_t from, WriteSorter&
     sorter.sorted.clear();
 }
 
-void CoinsStore::CollectChunk(Shard& shard, WriteOutRun& run, uint64_t limit, uint64_t& size, std::vector<CoinWrite>& writes, std::vector<Node*>& nodes) const
+//! The most workers a flush or a run has. LevelDB takes one batch at a time: these keep it busy, and more
+//! would wait for it.
+static constexpr size_t MAX_WRITE_WORKERS{4};
+
+void CoinsStore::RunRanges(size_t count, const std::function<void(size_t, const std::function<void()>&)>& work) noexcept
+{
+    // A range is written by whoever claims it first: a task of the pool, or this thread once its own range is
+    // done. This thread may hold cs_main, and the pool's workers may be busy with tasks waiting for it, so it
+    // never waits for a task that has not started: it takes the ranges no task has claimed, and waits only
+    // for those a task is writing. A task that comes up once its range is taken returns at once; what it
+    // shares with the call outlives it.
+    struct Helpers {
+        Mutex mutex;
+        std::condition_variable cv;
+        std::vector<bool> claimed GUARDED_BY(mutex);
+        size_t running GUARDED_BY(mutex){0};
+    };
+    const auto helpers{std::make_shared<Helpers>()};
+    WITH_LOCK(helpers->mutex, helpers->claimed.assign(count, false));
+    std::function<void()> start_others;
+    if (count > 1 && m_flush_helpers) {
+        start_others = [&] {
+            for (size_t i{0}; i + 1 < count; ++i) {
+                // noexcept: a failed write is the worker's error; anything else terminates rather than
+                // leave the caller waiting for the range.
+                auto task{[helpers, i, &work]() noexcept {
+                    {
+                        LOCK(helpers->mutex);
+                        if (helpers->claimed[i]) return;
+                        helpers->claimed[i] = true;
+                        ++helpers->running;
+                    }
+                    WAITED_FOR_UNDER_LOCK("a flush helper"); // a forced flush waits with cs_main held
+                    work(i, {});
+                    LOCK(helpers->mutex);
+                    --helpers->running;
+                    helpers->cv.notify_all();
+                }};
+                // A pool that takes no task leaves the ranges to this thread.
+                if (!m_flush_helpers->Submit(std::move(task), /*front=*/true)) break;
+            }
+        };
+    }
+    work(count - 1, start_others);
+    // The ranges no task has claimed (all of them where the others were never started), one after the other,
+    // from the highest down.
+    for (size_t i{count - 1}; i-- > 0;) {
+        {
+            LOCK(helpers->mutex);
+            if (helpers->claimed[i]) continue;
+            helpers->claimed[i] = true;
+        }
+        work(i, {});
+    }
+    WAIT_LOCK(helpers->mutex, lock);
+    helpers->cv.wait(lock, [&]() EXCLUSIVE_LOCKS_REQUIRED(helpers->mutex) { return helpers->running == 0; });
+}
+
+//! A worker of a run: its shards, the chunk it is filling, and its part of the run's counts.
+struct CoinsStore::RunWorker {
+    //! The worker's shards, [begin, end), which it takes from the highest down.
+    size_t begin{0};
+    size_t end{0};
+    //! The chunk: its changes, and the entries those of them come from that are settled once it is written.
+    std::vector<CoinWrite> writes;
+    std::vector<Node*> nodes;
+    //! The shards the chunk took entries from, each with the offset of its first node. A chunk fills across
+    //! shards, so that a small run is a few database batches and not one for every shard.
+    std::vector<std::pair<Shard*, size_t>> spans;
+    WriteSorter sorter;
+    //! What `writes` comes to as a database batch (BatchBytes()).
+    uint64_t size{0};
+    //! The worker's part of the run's count, bytes and oldest_left (WriteOutRun).
+    size_t count{0};
+    size_t bytes{0};
+    int oldest_left{std::numeric_limits<int>::max()};
+    std::exception_ptr error;
+};
+
+void CoinsStore::CollectChunk(Shard& shard, const WriteOutRun& run, uint64_t limit, RunWorker& worker) const
 {
     AssertLockHeld(shard.mutex);
     // A walk of the whole map. A chunk is written and settled before the shard is walked again, so a walk
@@ -883,8 +962,8 @@ void CoinsStore::CollectChunk(Shard& shard, WriteOutRun& run, uint64_t limit, ui
             oldest_left = std::min<int>(oldest_left, entry.height);
             continue;
         }
-        if (size >= limit) {
-            run.oldest_left = std::min<int>(run.oldest_left, oldest_left);
+        if (worker.size >= limit) {
+            worker.oldest_left = std::min<int>(worker.oldest_left, oldest_left);
             return;
         }
         // An entry that owes an erase holds a coin (never a spent cell); only its coin's height is asked for.
@@ -892,27 +971,27 @@ void CoinsStore::CollectChunk(Shard& shard, WriteOutRun& run, uint64_t limit, ui
             // The coin is not the run's to write, the erase under it is: left behind, it would be missing
             // from a database whose marker closes at the run's head. Written, the entry owes nothing but
             // its coin, at the coin's height, for a later run.
-            writes.push_back({node->first, std::nullopt});
-            size += BatchBytes(writes.back());
-            ++run.count;
+            worker.writes.push_back({node->first, std::nullopt});
+            worker.size += BatchBytes(worker.writes.back());
+            ++worker.count;
             Detach(shard, *node);
             Transit(entry, Event::RunWritesOwed, created);
             DropApart(shard, *node);
             Attach(shard, *node);
-            run.oldest_left = std::min<int>(run.oldest_left, created);
+            worker.oldest_left = std::min<int>(worker.oldest_left, created);
             continue;
         }
-        writes.push_back({node->first, SpentEntry(entry) ? std::nullopt : std::make_optional(CoinOf(shard, *node))});
-        nodes.push_back(node);
-        size += BatchBytes(writes.back());
-        ++run.count;
-        run.bytes += static_cast<size_t>(DirtyBytes(entry));
+        worker.writes.push_back({node->first, SpentEntry(entry) ? std::nullopt : std::make_optional(CoinOf(shard, *node))});
+        worker.nodes.push_back(node);
+        worker.size += BatchBytes(worker.writes.back());
+        ++worker.count;
+        worker.bytes += static_cast<size_t>(DirtyBytes(entry));
         // Not fresh from here on (StreamWriteOut()).
         Transit(entry, Event::RunCollects);
     }
     // The oldest change left behind in this shard: the database holds the state one below it once the run
     // has landed.
-    run.oldest_left = std::min<int>(run.oldest_left, oldest_left);
+    worker.oldest_left = std::min<int>(worker.oldest_left, oldest_left);
 }
 
 void CoinsStore::SettleNode(Shard& shard, Node& node) const
@@ -937,48 +1016,91 @@ void CoinsStore::SettleNode(Shard& shard, Node& node) const
     Attach(shard, node);
 }
 
+void CoinsStore::StreamShards(const WriteOutRun& run, uint64_t limit, size_t group, std::atomic<bool>& failed, RunWorker& worker)
+{
+    const auto write_chunk{[&] {
+        if (worker.writes.empty()) return;
+        // Nothing below goes by a write's place: the nodes are settled by their own list.
+        if (!m_shard_hasher) SortWrites(worker.writes, 0, worker.sorter);
+        // Under the run's two heads (BeginWriteOut()).
+        base->WriteRun(worker.writes, run.new_head, run.old_head, /*final=*/false);
+        for (size_t i{0}; i < worker.spans.size(); ++i) {
+            Shard& shard{*worker.spans[i].first};
+            const size_t end{i + 1 < worker.spans.size() ? worker.spans[i + 1].second : worker.nodes.size()};
+            LOCK(shard.mutex);
+            for (size_t n{worker.spans[i].second}; n < end; ++n) SettleNode(shard, *worker.nodes[n]);
+            ++shard.settles;
+        }
+        worker.writes.clear();
+        worker.nodes.clear();
+        worker.spans.clear();
+        worker.size = 0;
+    }};
+    try {
+        // From the highest shard down, for the reason given in Flush().
+        for (size_t index{worker.end}; index-- > worker.begin;) {
+            Shard& shard{m_shards[index]};
+            while (true) {
+                // Another worker's write failed: the run is abandoned, with what is collected left as it is.
+                if (failed.load(std::memory_order_relaxed)) return;
+                const size_t before{worker.nodes.size()};
+                WITH_LOCK(shard.mutex, CollectChunk(shard, run, limit, worker));
+                if (worker.nodes.size() > before) worker.spans.emplace_back(&shard, before);
+                // Below the limit the shard has nothing more for this run, and the chunk goes on to the next.
+                if (worker.size < limit) break;
+                write_chunk();
+            }
+            // The next shard down begins another part of the base: what there is of this one goes in one
+            // write, unless that is a small one.
+            if (group && index % group == 0 && worker.size >= limit / 2) write_chunk();
+        }
+        write_chunk();
+    } catch (const std::runtime_error&) {
+        // The base's write failed. StreamWriteOut() throws it on once every worker is through.
+        worker.error = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+    }
+}
+
 void CoinsStore::StreamWriteOut(WriteOutRun& run, const std::function<uint256(int)>& block_at, uint64_t batch_bytes)
 {
     // At least one change to a chunk, whatever the limit.
     const uint64_t limit{std::max<uint64_t>(batch_bytes, 1)};
-    uint64_t size{0};
-    std::vector<CoinWrite> writes;
-    std::vector<Node*> nodes;
-    // The shards the chunk took entries from, each with the offset of its first node. A chunk fills across
-    // shards, so that a small run is a few database batches and not one for every shard.
-    std::vector<std::pair<Shard*, size_t>> spans;
-    WriteSorter sorter;
-    const auto write_chunk{[&] {
-        if (writes.empty()) return;
-        // Nothing below goes by a write's place: the nodes are settled by their own list.
-        if (!m_shard_hasher) SortWrites(writes, 0, sorter);
-        // Under the run's two heads (BeginWriteOut()).
-        base->WriteRun(writes, run.new_head, run.old_head, /*final=*/false);
-        for (size_t i{0}; i < spans.size(); ++i) {
-            Shard& shard{*spans[i].first};
-            const size_t end{i + 1 < spans.size() ? spans[i + 1].second : nodes.size()};
-            LOCK(shard.mutex);
-            for (size_t n{spans[i].second}; n < end; ++n) SettleNode(shard, *nodes[n]);
-            ++shard.settles;
-        }
-        writes.clear();
-        nodes.clear();
-        spans.clear();
-        size = 0;
-    }};
-    // From the highest shard down, for the reason given in Flush().
-    for (size_t index{m_shards.size()}; index-- > 0;) {
-        Shard& shard{m_shards[index]};
-        while (true) {
-            const size_t before{nodes.size()};
-            WITH_LOCK(shard.mutex, CollectChunk(shard, run, limit, size, writes, nodes));
-            if (nodes.size() > before) spans.emplace_back(&shard, before);
-            // Below the limit the shard has nothing more for this run, and the chunk goes on to the next.
-            if (size < limit) break;
-            write_chunk();
-        }
+    // The shards of one part of the base (SetBaseWrites()), 0 over a base without parts.
+    const size_t group{m_run_parts && m_shards.size() % m_run_parts == 0 ? m_shards.size() / m_run_parts : 0};
+    const size_t groups{group ? m_run_parts : m_shards.size()};
+    // Over a base of parts, a worker for every chunk there may be, a range of the parts each, and no more
+    // than there are cores: a change is 38 bytes of a chunk at least. A run of one chunk, a small cache's,
+    // has one worker, as has any run over another base.
+    const uint64_t cores{std::max(1U, std::thread::hardware_concurrency())};
+    const uint64_t wanted{m_run_parts ? GetDirtyCount() * uint64_t{38} / limit : 1};
+    // The run's calls are its chunks: with a worker more, the chunks of one worker more, and one for every
+    // part at the most that ends a chunk early. The base has room for so many (SetBaseWrites()), so a run
+    // of many chunks has fewer workers, down to one and the calls of its chunks alone. A change is about
+    // twice its least where most are coins.
+    const uint64_t room{m_run_calls ? std::max<uint64_t>(m_run_calls / (2 * std::max<uint64_t>(wanted, 1)), 1) : MAX_WRITE_WORKERS};
+    std::vector<RunWorker> workers(std::clamp<uint64_t>(wanted, 1, std::min<uint64_t>({MAX_WRITE_WORKERS, cores, groups, room})));
+    for (size_t i{0}; i < workers.size(); ++i) {
+        workers[i].begin = m_shards.size() / groups * (groups * i / workers.size());
+        workers[i].end = m_shards.size() / groups * (groups * (i + 1) / workers.size());
     }
-    write_chunk();
+    // The workers' chunks are a chunk's size between them: what the run holds beyond the tier is what a run
+    // with one worker holds.
+    const uint64_t share{std::max<uint64_t>(limit / workers.size(), 1)};
+    std::atomic<bool> failed{false};
+    RunRanges(workers.size(), [&](size_t i, const std::function<void()>& start_others) {
+        // No chunk has to be in the database before another is written: the others start at once.
+        if (start_others) start_others();
+        StreamShards(run, share, group, failed, workers[i]);
+    });
+    for (const RunWorker& worker : workers) {
+        if (worker.error) std::rethrow_exception(worker.error);
+    }
+    for (const RunWorker& worker : workers) {
+        run.count += worker.count;
+        run.bytes += worker.bytes;
+        run.oldest_left = std::min(run.oldest_left, worker.oldest_left);
+    }
     run.settled_height = std::min(run.head_height, run.oldest_left == std::numeric_limits<int>::max() ? run.head_height : run.oldest_left - 1);
     Assume(run.final || run.settled_height >= run.bound_height);
     if (run.final) {
@@ -1020,10 +1142,6 @@ struct CoinsStore::Wipe {
     //! A worker's write failed: the others take no further shard.
     std::atomic<bool> failed{false};
 };
-
-//! The most workers a flush has. The database takes one batch at a time: these keep it busy, and more
-//! would wait for it.
-static constexpr size_t MAX_WIPE_WORKERS{4};
 
 //! A worker of a flush: its shards, the batch it is filling, and the shards whose changes are in it.
 struct CoinsStore::WipeWorker {
@@ -1163,67 +1281,19 @@ void CoinsStore::Flush(bool /*reallocate_cache*/)
     // small cache's, has one.
     const uint64_t cores{std::max(1U, std::thread::hardware_concurrency())};
     const uint64_t wanted{m_base_concurrent ? GetDirtyCount() * uint64_t{38} / wipe.limit / 2 : 1};
-    std::vector<WipeWorker> workers(std::clamp<uint64_t>(wanted, 1, std::min<uint64_t>({MAX_WIPE_WORKERS, cores, m_shards.size()})));
+    std::vector<WipeWorker> workers(std::clamp<uint64_t>(wanted, 1, std::min<uint64_t>({MAX_WRITE_WORKERS, cores, m_shards.size()})));
     for (size_t i{0}; i < workers.size(); ++i) {
         workers[i].begin = m_shards.size() * i / workers.size();
         workers[i].end = m_shards.size() * (i + 1) / workers.size();
     }
-    // noexcept: tasks of the pool write into `wipe` and `workers` until they are waited for below, so nothing may
-    // leave this scope early. A failed write is the worker's error (RunWipeWorker()); anything else, a failed
-    // allocation, terminates.
-    [&]() noexcept {
-        // The worker of the highest range runs here, and hands the others to the helpers' pool once its first
-        // batch is in. A range is written by whoever claims it first: a task of the pool, or this thread once
-        // its own range is done. This thread may hold cs_main, and the pool's workers may be busy with tasks
-        // waiting for it, so it never waits for a task that has not started: it takes the ranges no task has
-        // claimed, and waits only for those a task is writing. A task that comes up once its range is taken
-        // returns at once; what it shares with the flush outlives the call.
-        struct Helpers {
-            Mutex mutex;
-            std::condition_variable cv;
-            std::vector<bool> claimed GUARDED_BY(mutex);
-            size_t running GUARDED_BY(mutex){0};
-        };
-        const auto helpers{std::make_shared<Helpers>()};
-        WITH_LOCK(helpers->mutex, helpers->claimed.assign(workers.size(), false));
-        WipeWorker& first{workers.back()};
-        if (workers.size() > 1 && m_flush_helpers) {
-            first.after_first_batch = [&] {
-                for (size_t i{0}; i + 1 < workers.size(); ++i) {
-                    // noexcept: a failed write is the worker's error; anything else terminates rather than
-                    // leave the flush waiting for the range.
-                    auto task{[this, helpers, i, &wipe, &workers]() noexcept {
-                        {
-                            LOCK(helpers->mutex);
-                            if (helpers->claimed[i]) return;
-                            helpers->claimed[i] = true;
-                            ++helpers->running;
-                        }
-                        WAITED_FOR_UNDER_LOCK("a flush helper"); // a forced flush waits with cs_main held
-                        RunWipeWorker(wipe, workers[i]);
-                        LOCK(helpers->mutex);
-                        --helpers->running;
-                        helpers->cv.notify_all();
-                    }};
-                    // A pool that takes no task leaves the ranges to this thread.
-                    if (!m_flush_helpers->Submit(std::move(task), /*front=*/true)) break;
-                }
-            };
-        }
-        RunWipeWorker(wipe, first);
-        // The ranges no task has claimed (all of them where the highest range had nothing to write), one after
-        // the other, from the highest down.
-        for (size_t i{workers.size() - 1}; i-- > 0;) {
-            {
-                LOCK(helpers->mutex);
-                if (helpers->claimed[i]) continue;
-                helpers->claimed[i] = true;
-            }
-            RunWipeWorker(wipe, workers[i]);
-        }
-        WAIT_LOCK(helpers->mutex, lock);
-        helpers->cv.wait(lock, [&]() EXCLUSIVE_LOCKS_REQUIRED(helpers->mutex) { return helpers->running == 0; });
-    }();
+    // The worker of the highest range hands the others to the helpers' pool once its first batch is in; where
+    // it has nothing to write, this thread writes every range. Tasks of the pool write into `wipe` and
+    // `workers` until RunRanges() has waited for them. A failed write is the worker's error
+    // (RunWipeWorker()); anything else, a failed allocation, terminates.
+    RunRanges(workers.size(), [&](size_t i, const std::function<void()>& start_others) {
+        workers[i].after_first_batch = start_others;
+        RunWipeWorker(wipe, workers[i]);
+    });
     for (const WipeWorker& worker : workers) {
         if (!worker.error) continue;
         // The changes of the batch that failed are gone from memory and not in the database, which is

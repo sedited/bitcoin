@@ -1984,7 +1984,7 @@ void Chainstate::InitCoinsCache(size_t cache_size_bytes)
     assert(m_coins_views != nullptr);
     m_coinstip_cache_size_bytes = cache_size_bytes;
     m_coins_views->InitCache(m_chainman.m_connect_pool, m_chainman.ConnectWindow());
-    m_coins_views->m_store->SetBaseWrites(m_chainman.m_options.coins_view.batch_write_bytes, /*concurrent=*/true);
+    m_coins_views->m_store->SetBaseWrites(m_chainman.m_options.coins_view.batch_write_bytes, /*concurrent=*/true, m_coins_views->m_dbview.ShardParts(), m_coins_views->m_dbview.RunCalls());
     m_coins_views->m_store->SetFlushHelpers(m_chainman.m_connect_pool.get());
 }
 
