@@ -6,6 +6,7 @@
 #include <txdb.h>
 
 #include <coins.h>
+#include <txdb_backend.h>
 #include <dbwrapper.h>
 #include <logging/timer.h>
 #include <primitives/transaction.h>
@@ -34,7 +35,44 @@ static constexpr uint8_t DB_COINS{'c'};
 // Threshold for warning when writing this many dirty cache entries to disk.
 static constexpr size_t WARN_FLUSH_COINS_COUNT{10'000'000};
 
-bool CCoinsViewDB::NeedsUpgrade()
+namespace {
+class LevelDbCoins final : public CoinsDbBackend
+{
+    const CoinsViewOptions m_options;
+    std::unique_ptr<CDBWrapper> m_db;
+    //! Guards m_open_marker.
+    Mutex m_marker_mutex;
+    //! The pair of heads (new, old) of the marker WriteRun() wrote last and left open: on disk, with the
+    //! best block erased. Unset whenever that is not known to be what the database holds.
+    std::optional<std::pair<uint256, uint256>> m_open_marker GUARDED_BY(m_marker_mutex);
+
+public:
+    LevelDbCoins(const DBParams& db_params, const CoinsViewOptions& options);
+
+    std::optional<Coin> GetCoin(const COutPoint& outpoint) const override;
+    bool HaveCoin(const COutPoint& outpoint) const override;
+    uint256 GetBestBlock() const override;
+    std::vector<uint256> GetHeadBlocks() const override;
+    void BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block_hash) override EXCLUSIVE_LOCKS_REQUIRED(!m_marker_mutex);
+    //! See CCoinsView::WriteRun. The marker (new_head, old_head) is written with the first batch and, unless
+    //! the run is final, left in place. Nothing is assumed about a marker another object left in the
+    //! database; the marker this object wrote last and left open is remembered, and a call with the same
+    //! pair of heads writes its changes alone. The marker's keys sort below and above every coin's: a
+    //! batch that carries them covers the whole range of keys whatever coins it holds, and the batches of
+    //! a caller that writes neighbouring coins together are disjoint ranges only without them. Several threads
+    //! (the store's flush workers, up to four) may call it at once with the same pair of heads and neither
+    //! final, and the database takes the batches one after the other.
+    void WriteRun(const std::vector<CoinWrite>& writes, const uint256& new_head, const uint256& old_head, bool final) override EXCLUSIVE_LOCKS_REQUIRED(!m_marker_mutex);
+    void WriteCoins(const std::vector<CoinWrite>& writes) override;
+    std::unique_ptr<CCoinsViewCursor> Cursor() const override;
+    bool NeedsUpgrade() override;
+    size_t EstimateSize() const override;
+    void CompactFull() override { m_db->CompactFull(); }
+    std::optional<std::string> GetProperty(const std::string& property) override;
+};
+} // namespace
+
+bool LevelDbCoins::NeedsUpgrade()
 {
     std::unique_ptr<CDBIterator> cursor{m_db->NewIterator()};
     // DB_COINS was deprecated in v0.15.0, commit
@@ -67,10 +105,19 @@ bool PutCoin(CDBBatch& batch, const CoinWrite& write)
 
 } // namespace
 
+LevelDbCoins::LevelDbCoins(const DBParams& db_params, const CoinsViewOptions& options) :
+    m_options{options},
+    m_db{std::make_unique<CDBWrapper>(db_params)} { }
+
+std::unique_ptr<CoinsDbBackend> MakeLevelDbCoins(const DBParams& db_params, const CoinsViewOptions& options)
+{
+    return std::make_unique<LevelDbCoins>(db_params, options);
+}
+
 CCoinsViewDB::CCoinsViewDB(DBParams db_params, CoinsViewOptions options) :
     m_db_params{std::move(db_params)},
     m_options{std::move(options)},
-    m_db{std::make_unique<CDBWrapper>(m_db_params)} { }
+    m_backend{MakeLevelDbCoins(m_db_params, m_options)} { }
 
 CCoinsViewDB::~CCoinsViewDB()
 {
@@ -82,7 +129,7 @@ CCoinsViewDB::~CCoinsViewDB()
     }
 }
 
-std::optional<Coin> CCoinsViewDB::GetCoin(const COutPoint& outpoint) const
+std::optional<Coin> LevelDbCoins::GetCoin(const COutPoint& outpoint) const
 {
     Coin coin;
     const CDBWrapper::ReadStatus res = m_db->TryRead(CoinEntry(&outpoint), coin);
@@ -104,24 +151,35 @@ std::optional<Coin> CCoinsViewDB::GetCoin(const COutPoint& outpoint) const
     return coin;
 }
 
-std::optional<Coin> CCoinsViewDB::PeekCoin(const COutPoint& outpoint) const
+std::optional<Coin> CCoinsViewDB::GetCoin(const COutPoint& outpoint) const { return m_backend->GetCoin(outpoint); }
+std::optional<Coin> CCoinsViewDB::PeekCoin(const COutPoint& outpoint) const { return m_backend->GetCoin(outpoint); }
+bool CCoinsViewDB::HaveCoin(const COutPoint& outpoint) const { return m_backend->HaveCoin(outpoint); }
+uint256 CCoinsViewDB::GetBestBlock() const { return m_backend->GetBestBlock(); }
+std::vector<uint256> CCoinsViewDB::GetHeadBlocks() const { return m_backend->GetHeadBlocks(); }
+void CCoinsViewDB::BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block_hash) { m_backend->BatchWrite(cursor, block_hash); }
+void CCoinsViewDB::WriteRun(const std::vector<CoinWrite>& writes, const uint256& new_head, const uint256& old_head, bool final)
 {
-    return GetCoin(outpoint);
+    m_backend->WriteRun(writes, new_head, old_head, final);
 }
+void CCoinsViewDB::WriteCoins(const std::vector<CoinWrite>& writes) { m_backend->WriteCoins(writes); }
+std::unique_ptr<CCoinsViewCursor> CCoinsViewDB::Cursor() const { return m_backend->Cursor(); }
+bool CCoinsViewDB::NeedsUpgrade() { return m_backend->NeedsUpgrade(); }
+size_t CCoinsViewDB::EstimateSize() const { return m_backend->EstimateSize(); }
+std::optional<std::string> CCoinsViewDB::GetDBProperty(const std::string& property) { return m_backend->GetProperty(property); }
 
-bool CCoinsViewDB::HaveCoin(const COutPoint& outpoint) const
+bool LevelDbCoins::HaveCoin(const COutPoint& outpoint) const
 {
     return m_db->Exists(CoinEntry(&outpoint));
 }
 
-uint256 CCoinsViewDB::GetBestBlock() const {
+uint256 LevelDbCoins::GetBestBlock() const {
     uint256 hashBestChain;
     if (!m_db->Read(DB_BEST_BLOCK, hashBestChain))
         return uint256();
     return hashBestChain;
 }
 
-std::vector<uint256> CCoinsViewDB::GetHeadBlocks() const {
+std::vector<uint256> LevelDbCoins::GetHeadBlocks() const {
     std::vector<uint256> vhashHeadBlocks;
     if (!m_db->Read(DB_HEAD_BLOCKS, vhashHeadBlocks)) {
         return std::vector<uint256>();
@@ -129,7 +187,7 @@ std::vector<uint256> CCoinsViewDB::GetHeadBlocks() const {
     return vhashHeadBlocks;
 }
 
-void CCoinsViewDB::BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block_hash)
+void LevelDbCoins::BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block_hash)
 {
     CDBBatch batch(*m_db);
     size_t count = 0;
@@ -197,7 +255,7 @@ void CCoinsViewDB::BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block
     LogDebug(BCLog::COINDB, "Committed %u changed transaction outputs (out of %u) to coin database...", (unsigned int)dirty_count, (unsigned int)count);
 }
 
-void CCoinsViewDB::WriteRun(const std::vector<CoinWrite>& writes, const uint256& new_head, const uint256& old_head, bool final)
+void LevelDbCoins::WriteRun(const std::vector<CoinWrite>& writes, const uint256& new_head, const uint256& old_head, bool final)
 {
     assert(!new_head.IsNull());
     CDBBatch batch(*m_db);
@@ -262,7 +320,7 @@ void CCoinsViewDB::WriteRun(const std::vector<CoinWrite>& writes, const uint256&
     if (nearly_full) simulate_crash();
 }
 
-void CCoinsViewDB::WriteCoins(const std::vector<CoinWrite>& writes)
+void LevelDbCoins::WriteCoins(const std::vector<CoinWrite>& writes)
 {
     CDBBatch batch(*m_db);
     for (const CoinWrite& write : writes) PutCoin(batch, write);
@@ -270,12 +328,12 @@ void CCoinsViewDB::WriteCoins(const std::vector<CoinWrite>& writes)
     m_db->WriteBatch(batch);
 }
 
-size_t CCoinsViewDB::EstimateSize() const
+size_t LevelDbCoins::EstimateSize() const
 {
     return m_db->EstimateSize(DB_COIN, uint8_t(DB_COIN + 1));
 }
 
-std::optional<std::string> CCoinsViewDB::GetDBProperty(const std::string& property)
+std::optional<std::string> LevelDbCoins::GetProperty(const std::string& property)
 {
     return m_db->GetProperty(property);
 }
@@ -290,7 +348,7 @@ std::shared_future<void> CCoinsViewDB::CompactFullAsync()
         try {
             util::ThreadRename("utxocompact");
 
-            m_db->CompactFull();
+            m_backend->CompactFull();
         } catch (const std::runtime_error& e) {
             LogWarning("Failed chainstate compaction (%s)", e.what());
         }
@@ -298,7 +356,8 @@ std::shared_future<void> CCoinsViewDB::CompactFullAsync()
     return m_compaction;
 }
 
-/** Specialization of CCoinsViewCursor to iterate over a CCoinsViewDB */
+namespace {
+/** Specialization of CCoinsViewCursor to iterate over the coins of a LevelDB database */
 class CCoinsViewDBCursor: public CCoinsViewCursor
 {
 public:
@@ -318,10 +377,11 @@ private:
     std::unique_ptr<CDBIterator> pcursor;
     std::pair<char, COutPoint> keyTmp;
 
-    friend class CCoinsViewDB;
+    friend class LevelDbCoins;
 };
+} // namespace
 
-std::unique_ptr<CCoinsViewCursor> CCoinsViewDB::Cursor() const
+std::unique_ptr<CCoinsViewCursor> LevelDbCoins::Cursor() const
 {
     /* It seems that there are no "const iterators" for LevelDB.  Since we
        only need read operations on it, use a const-cast to get around

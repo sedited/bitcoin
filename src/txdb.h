@@ -23,6 +23,7 @@
 #include <vector>
 
 class COutPoint;
+class CoinsDbBackend;
 class uint256;
 
 //! User-controlled performance and debug options.
@@ -39,13 +40,9 @@ class CCoinsViewDB final : public CCoinsView
 protected:
     DBParams m_db_params;
     CoinsViewOptions m_options;
-    std::unique_ptr<CDBWrapper> m_db;
+    //! What the coins are kept in.
+    std::unique_ptr<CoinsDbBackend> m_backend;
     std::shared_future<void> m_compaction;
-    //! Guards m_open_marker.
-    Mutex m_marker_mutex;
-    //! The pair of heads (new, old) of the marker WriteRun() wrote last and left open: on disk, with the
-    //! best block erased. Unset whenever that is not known to be what the database holds.
-    std::optional<std::pair<uint256, uint256>> m_open_marker GUARDED_BY(m_marker_mutex);
 public:
     explicit CCoinsViewDB(DBParams db_params, CoinsViewOptions options);
     ~CCoinsViewDB() override;
@@ -55,16 +52,10 @@ public:
     bool HaveCoin(const COutPoint& outpoint) const override;
     uint256 GetBestBlock() const override;
     std::vector<uint256> GetHeadBlocks() const override;
-    void BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block_hash) override EXCLUSIVE_LOCKS_REQUIRED(!m_marker_mutex);
-    //! See CCoinsView::WriteRun. The marker (new_head, old_head) is written with the first batch and, unless
-    //! the run is final, left in place. Nothing is assumed about a marker another object left in the
-    //! database; the marker this object wrote last and left open is remembered, and a call with the same
-    //! pair of heads writes its changes alone. The marker's keys sort below and above every coin's: a
-    //! batch that carries them covers the whole range of keys whatever coins it holds, and the batches of
-    //! a caller that writes neighbouring coins together are disjoint ranges only without them. Several threads
-    //! (the store's flush workers, up to four) may call it at once with the same pair of heads and neither
-    //! final, and the database takes the batches one after the other.
-    void WriteRun(const std::vector<CoinWrite>& writes, const uint256& new_head, const uint256& old_head, bool final) override EXCLUSIVE_LOCKS_REQUIRED(!m_marker_mutex);
+    void BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block_hash) override;
+    //! See CCoinsView::WriteRun. Several threads (the store's flush workers, up to four) may call it at once
+    //! with the same pair of heads and neither final.
+    void WriteRun(const std::vector<CoinWrite>& writes, const uint256& new_head, const uint256& old_head, bool final) override;
     //! Write coins in one batch and touch nothing else: no marker, no best block. Only for values that are
     //! right whichever head the marker on disk names (CoinsStore::KeepWritten()).
     void WriteCoins(const std::vector<CoinWrite>& writes);
@@ -77,10 +68,10 @@ public:
 
     bool IsMemoryOnly() const { return m_db_params.memory_only; }
 
-    //! Perform a full compaction of the underlying LevelDB on a one-shot background thread.
+    //! Perform a full compaction of the database on a one-shot background thread.
     std::shared_future<void> CompactFullAsync() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
-    //! Return an underlying LevelDB property value, if available.
+    //! Return a property value of the database, if available.
     std::optional<std::string> GetDBProperty(const std::string& property);
 };
 

@@ -1,0 +1,47 @@
+// Copyright (c) 2026-present The Bitcoin Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef BITCOIN_TXDB_BACKEND_H
+#define BITCOIN_TXDB_BACKEND_H
+
+#include <coins.h>
+#include <uint256.h>
+
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+struct CoinsViewOptions;
+struct DBParams;
+
+/**
+ * What CCoinsViewDB keeps the coins in. The members are CCoinsViewDB's own, which say what each
+ * does; a backend throws std::runtime_error where the database fails.
+ */
+class CoinsDbBackend
+{
+public:
+    virtual ~CoinsDbBackend() = default;
+
+    virtual std::optional<Coin> GetCoin(const COutPoint& outpoint) const = 0;
+    virtual bool HaveCoin(const COutPoint& outpoint) const = 0;
+    virtual uint256 GetBestBlock() const = 0;
+    virtual std::vector<uint256> GetHeadBlocks() const = 0;
+    virtual void BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block_hash) = 0;
+    virtual void WriteRun(const std::vector<CoinWrite>& writes, const uint256& new_head, const uint256& old_head, bool final) = 0;
+    virtual void WriteCoins(const std::vector<CoinWrite>& writes) = 0;
+    virtual std::unique_ptr<CCoinsViewCursor> Cursor() const = 0;
+    virtual bool NeedsUpgrade() = 0;
+    virtual size_t EstimateSize() const = 0;
+    //! Returns when the database is as compact as it gets, or when that has been asked for.
+    virtual void CompactFull() = 0;
+    virtual std::optional<std::string> GetProperty(const std::string& property) = 0;
+};
+
+//! The coins as keys of a LevelDB database.
+std::unique_ptr<CoinsDbBackend> MakeLevelDbCoins(const DBParams& db_params, const CoinsViewOptions& options);
+
+#endif // BITCOIN_TXDB_BACKEND_H
