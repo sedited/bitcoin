@@ -20,6 +20,7 @@ add_executable(bench_bitcoin
   checkblockindex.cpp
   checkqueue.cpp
   cluster_linearize.cpp
+  coinsdb.cpp
   connectblock.cpp
   connectblock_mainnet.cpp
   crypto_hash.cpp
