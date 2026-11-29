@@ -136,6 +136,7 @@ BASE_SCRIPTS = [
     'feature_coins_lag.py',
     'feature_coins_lag_reorg.py',
     'feature_coins_lag_prune.py',
+    'feature_coinsdb_takeover.py',
     'feature_connect_window.py',
     'feature_connect_window.py --bip30-off',
     'feature_connect_window_double_spend.py',

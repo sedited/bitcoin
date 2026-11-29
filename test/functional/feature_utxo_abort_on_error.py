@@ -31,6 +31,8 @@ class UTXOAbortOnErrorTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 2
+        # The entry is edited with plyvel, in a LevelDB database.
+        self.extra_args = [["-coinsdbleveldb"], []]
 
     def skip_test_if_missing_module(self):
         if plyvel is None:
