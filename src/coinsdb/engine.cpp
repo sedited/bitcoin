@@ -388,12 +388,25 @@ uint64_t Engine::ListedDeltaBytes() const
     return bytes;
 }
 
+bool Engine::OverCap() const
+{
+    AssertLockHeld(m_mutex);
+    uint64_t bases{0};
+    for (const Entry& entry : m_entries) {
+        if (!entry.base) continue;
+        for (const TableSection& section : entry.table->Sections()) {
+            if (entry.live >> section.info.partition & 1) bases += entry.table->SectionSize(section);
+        }
+    }
+    return ListedDeltaBytes() > std::max(m_options.delta_cap, bases / 100 * m_options.cap_percent);
+}
+
 void Engine::WaitForMerges()
 {
     WAIT_LOCK(m_mutex, lock);
     // Tasks that are at the runner will bring the listed deltas down, or end having found that
     // nothing can: what is left then lies behind the files of a run in flight.
-    const auto go{[&]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return m_merge_error || m_tasks == 0 || ListedDeltaBytes() <= m_options.delta_cap; }};
+    const auto go{[&]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return m_merge_error || m_tasks == 0 || !OverCap(); }};
     if (!go()) {
         const auto start{SteadyClock::now()};
         ++m_waits;
@@ -420,7 +433,6 @@ std::optional<Engine::MergePlan> Engine::PickMerge()
     size_t deltas{0};
     //! The oldest delta file a superblock lists.
     std::optional<size_t> oldest;
-    uint64_t listed_bytes{0};
     for (size_t i{0}; i < entries.size(); ++i) {
         const Entry& entry{entries[i]};
         if (!entry.base) {
@@ -431,7 +443,6 @@ std::optional<Engine::MergePlan> Engine::PickMerge()
             if (!(entry.live >> section.info.partition & 1)) continue;
             const uint64_t bytes{entry.table->SectionSize(section)};
             stacks[section.info.partition].push_back({i, bytes, entry.listed, entry.base});
-            if (entry.listed && !entry.base) listed_bytes += bytes;
         }
     }
     const auto free{[&](uint32_t p) { return !(merging >> p & 1); }};
@@ -473,7 +484,7 @@ std::optional<Engine::MergePlan> Engine::PickMerge()
     }
 
     // Over the cap: the partition with the most deltas to fold into its base.
-    if (listed_bytes > m_options.delta_cap) {
+    if (OverCap()) {
         std::optional<uint32_t> most;
         uint64_t most_bytes{0};
         for (uint32_t p{0}; p < PARTITIONS; ++p) {

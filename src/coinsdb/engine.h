@@ -86,9 +86,12 @@ struct Options {
     uint32_t rewrite_percent{25};
     //! This many neighbouring delta sections of similar size are merged into one.
     uint32_t tier_width{4};
-    //! The bytes of listed delta sections above which a write call waits for merges, which then
-    //! go by this number and not by sizes.
+    //! The cap: the bytes of listed delta sections above which a write call waits for merges, which
+    //! then go by the cap and not by sizes. It is `delta_cap`, or `cap_percent` percent of the bases
+    //! where that is more: merges by sizes fold a partition's deltas at `rewrite_percent` of its
+    //! base, and a cap that did not grow with the bases would come to fold them sooner than that.
     uint64_t delta_cap{uint64_t{1} << 30};
+    uint32_t cap_percent{50};
     //! The count of delta files above which the oldest is merged away, whatever the sizes say.
     uint32_t file_ceiling{512};
 };
@@ -354,6 +357,8 @@ private:
     void Publish(const std::shared_ptr<const Table>& own, const std::optional<Heads>& heads) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex);
 
     uint64_t ListedDeltaBytes() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    //! Whether the listed deltas are over the cap.
+    bool OverCap() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     //! Wait while the listed deltas are over the cap and tasks are at work on them.
     void WaitForMerges() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     //! The merge that is due most among the partitions no merge is under way in.

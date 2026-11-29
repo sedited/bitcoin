@@ -40,6 +40,8 @@ Options TestOptions(uint32_t page_size)
     options.salt = Salt{0x0123456789abcdef, 0xfedcba9876543210};
     options.obfuscation = {std::byte{0x11}, std::byte{0xa7}, std::byte{0x02}, std::byte{0xfe},
                            std::byte{0x40}, std::byte{0x99}, std::byte{0x63}, std::byte{0x08}};
+    // The cap is the bytes a test sets, whatever its bases.
+    options.cap_percent = 0;
     return options;
 }
 
@@ -1237,6 +1239,53 @@ BOOST_AUTO_TEST_CASE(a_run_larger_than_the_cap)
     BOOST_CHECK(stats.merges > 0);
     BOOST_CHECK_EQUAL(stats.merges, stats.base_merges);
     BOOST_CHECK(stats.listed_delta_bytes <= options.delta_cap);
+    BOOST_CHECK_EQUAL(stats.waits, 0U);
+    CheckCoins(engine, script.visible.back());
+    CheckStacks(engine);
+}
+
+// The cap grows with the bases: deltas over its bytes stay as they are while they are under its
+// percent of the bases, and are folded into the bases once they are over that as well.
+BOOST_AUTO_TEST_CASE(the_cap_grows_with_the_bases)
+{
+    const uint32_t page_size{256};
+    FastRandomContext rng{true};
+    Script script{rng, page_size};
+    script.partitions = 3;
+    script.Last(120, 1, 0);
+    script.Last(2, 2, 1);
+    for (uint8_t i{0}; i < 6; ++i) script.Last(80, 3 + i, 2 + i);
+
+    Options options{TestOptions(page_size)};
+    // No merge by sizes, and every listed delta is over the bytes of the cap.
+    options.tier_width = 1000;
+    options.rewrite_percent = 1'000'000;
+    options.delta_cap = 0;
+    InlineRunner runner;
+    options.runner = &runner;
+    MemoryFiles files;
+    {
+        // All is merged into bases.
+        Engine engine{files, options};
+        Apply(engine, script.ops[0]);
+        const Stats stats{engine.GetStats()};
+        BOOST_CHECK_EQUAL(stats.listed_delta_bytes, 0U);
+        BOOST_CHECK(stats.base_bytes > 0);
+    }
+    options.cap_percent = 100;
+    Engine engine{files, options};
+    // A run that changes less than the bases hold.
+    Apply(engine, script.ops[1]);
+    Stats stats{engine.GetStats()};
+    BOOST_CHECK(stats.listed_delta_bytes > 0);
+    BOOST_CHECK(stats.listed_delta_bytes < stats.base_bytes);
+    BOOST_CHECK_EQUAL(stats.merges, 0U);
+    // Runs that together change more.
+    for (size_t i{2}; i < script.ops.size(); ++i) Apply(engine, script.ops[i]);
+    stats = engine.GetStats();
+    BOOST_CHECK(stats.merges > 0);
+    BOOST_CHECK_EQUAL(stats.merges, stats.base_merges);
+    BOOST_CHECK(stats.listed_delta_bytes <= stats.base_bytes);
     BOOST_CHECK_EQUAL(stats.waits, 0U);
     CheckCoins(engine, script.visible.back());
     CheckStacks(engine);
