@@ -209,10 +209,18 @@ Engine::~Engine()
     m_link->Close();
 }
 
+size_t Engine::ReaderSlotOfThread()
+{
+    static std::atomic<size_t> next{0};
+    thread_local const size_t slot{next.fetch_add(1, std::memory_order_relaxed) % READER_SLOTS};
+    return slot;
+}
+
 std::shared_ptr<const FileSet> Engine::Set() const
 {
-    LOCK(m_set_mutex);
-    return m_set;
+    ReaderSlot& slot{m_readers[ReaderSlotOfThread()]};
+    LOCK(slot.mutex);
+    return slot.set;
 }
 
 bool Engine::Get(const FileSet& set, const Key& key, std::vector<std::byte>& value) const
@@ -220,7 +228,7 @@ bool Engine::Get(const FileSet& set, const Key& key, std::vector<std::byte>& val
     const uint32_t partition{m_hasher.Partition(key.txid)};
     Touched touched;
     const bool found{Lookup(set.stacks[partition], m_hasher, key, value, touched)};
-    LookupCounters& counters{m_lookups[partition]};
+    LookupCounters& counters{m_readers[ReaderSlotOfThread()].counters};
     const auto count{[](std::atomic<uint64_t>& counter, uint64_t n) {
         if (n) counter.fetch_add(n, std::memory_order_relaxed);
     }};
@@ -256,9 +264,14 @@ void Engine::ReplaceSet()
             if (entry->live >> section.info.partition & 1) set->stacks[section.info.partition].push_back({entry->table, &section});
         }
     }
-    std::shared_ptr<const FileSet> replaced{std::move(set)};
-    LOCK(m_set_mutex);
-    m_set.swap(replaced);
+    const std::shared_ptr<const FileSet> made{std::move(set)};
+    for (ReaderSlot& slot : m_readers) {
+        // The set a slot had goes when its last holder does, outside the slot's mutex.
+        const auto holder{std::make_shared<SetHolder>(made)};
+        std::shared_ptr<const FileSet> replaced{holder, made.get()};
+        LOCK(slot.mutex);
+        slot.set.swap(replaced);
+    }
 }
 
 std::shared_ptr<const Table> Engine::WriteDelta(std::span<const Change> changes, Bytes values)
@@ -751,7 +764,8 @@ void Engine::WriteCoins(std::span<const Change> changes, Bytes values)
 Stats Engine::GetStats() const
 {
     Stats stats;
-    for (const LookupCounters& counters : m_lookups) {
+    for (const ReaderSlot& slot : m_readers) {
+        const LookupCounters& counters{slot.counters};
         stats.lookups += counters.lookups.load(std::memory_order_relaxed);
         stats.found += counters.found.load(std::memory_order_relaxed);
         stats.pages_read += counters.pages.load(std::memory_order_relaxed);

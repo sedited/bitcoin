@@ -145,10 +145,10 @@ public:
 
     //! What a reader holds: the files as they are now. A reader that keeps it sees none of what
     //! is written later, and the files it names stay for as long as it does.
-    std::shared_ptr<const FileSet> Set() const EXCLUSIVE_LOCKS_REQUIRED(!m_set_mutex);
+    std::shared_ptr<const FileSet> Set() const;
     //! Look a key up in a set. False if there is no such coin.
     bool Get(const FileSet& set, const Key& key, std::vector<std::byte>& value) const;
-    bool Get(const Key& key, std::vector<std::byte>& value) const EXCLUSIVE_LOCKS_REQUIRED(!m_set_mutex) { return Get(*Set(), key, value); }
+    bool Get(const Key& key, std::vector<std::byte>& value) const { return Get(*Set(), key, value); }
     const Hasher& GetHasher() const { return m_hasher; }
     const DatabaseParams& Params() const { return m_params; }
 
@@ -175,18 +175,18 @@ public:
      * them down. What a run in flight wrote is not listed and does not count, so a run of any size
      * never waits for itself. A merge that failed makes every later call with changes throw.
      */
-    void WriteRun(std::span<const Change> changes, Bytes values, const uint256& new_head, const uint256& old_head, bool final) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+    void WriteRun(std::span<const Change> changes, Bytes values, const uint256& new_head, const uint256& old_head, bool final) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex);
     //! Write changes outside a run: one delta file, listed at once, alone, with the heads left as they are.
-    void WriteCoins(std::span<const Change> changes, Bytes values) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+    void WriteCoins(std::span<const Change> changes, Bytes values) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex);
 
     /**
      * Do the merge that is due most, if one is, then remove the retired files that nothing names
      * any more. A task at the runner does this until nothing is due. Returns whether a merge
      * was done. Throws what a file operation throws.
      */
-    bool MergeOne() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+    bool MergeOne() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex);
     //! Ask for the listed deltas of every partition to be merged into its base, whatever their sizes.
-    void RequestFullMerge() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+    void RequestFullMerge() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex);
 
     Stats GetStats() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
@@ -274,6 +274,23 @@ private:
         std::atomic<uint64_t> filter_passes{0};
         std::atomic<uint64_t> blobs{0};
     };
+    /**
+     * Where a thread gets the set from and counts its lookups. The threads are dealt over the
+     * slots, and a slot's pointer to the set has a count of holders of its own (SetHolder), so
+     * that a lookup writes no memory that the lookup of a thread at another slot writes.
+     */
+    struct alignas(64) ReaderSlot {
+        Mutex mutex;
+        std::shared_ptr<const FileSet> set GUARDED_BY(mutex);
+        LookupCounters counters;
+    };
+    //! Keeps the set for the holders of one slot's pointer.
+    struct alignas(64) SetHolder {
+        std::shared_ptr<const FileSet> set;
+    };
+    static constexpr size_t READER_SLOTS{64};
+    //! The slot of the calling thread.
+    static size_t ReaderSlotOfThread();
 
     Files& m_files;
     const Options m_options;
@@ -321,20 +338,17 @@ private:
     std::atomic<bool> m_closing{false};
     const std::shared_ptr<Link> m_link;
 
-    //! Guards the pointer alone. Taken last.
-    mutable Mutex m_set_mutex;
-    std::shared_ptr<const FileSet> m_set GUARDED_BY(m_set_mutex);
-
-    mutable std::array<LookupCounters, PARTITIONS> m_lookups;
+    //! A slot's mutex guards its pointer alone and is taken last.
+    mutable std::array<ReaderSlot, READER_SLOTS> m_readers;
 
     //! Make the set readers get from now on out of m_entries and m_durable.
-    void ReplaceSet() EXCLUSIVE_LOCKS_REQUIRED(m_mutex, !m_set_mutex);
+    void ReplaceSet() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     //! Write the changes of one call to a new delta file, synced.
     std::shared_ptr<const Table> WriteDelta(std::span<const Change> changes, Bytes values) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     //! Write a superblock. `own`: a file written outside a run, which joins the files here and is the
     //! only one the superblock lists anew; without it, every unlisted file is listed. `heads`: the
     //! heads the superblock names, or those it named before.
-    void Publish(const std::shared_ptr<const Table>& own, const std::optional<Heads>& heads) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+    void Publish(const std::shared_ptr<const Table>& own, const std::optional<Heads>& heads) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex);
 
     uint64_t ListedDeltaBytes() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     //! Wait while the listed deltas are over the cap and tasks are at work on them.
@@ -344,15 +358,15 @@ private:
     //! PickMerge(), and the partition is taken.
     std::optional<MergePlan> PlanMerge() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     //! Take a planned merge through MERGE_TABLE. The partition is free again when this returns or throws.
-    void RunMerge(const MergePlan& plan) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+    void RunMerge(const MergePlan& plan) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex);
     bool Removable(const Retired& retired) const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool HasRemovable() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     //! Step every retired file that nothing names any more through RETIRE_TABLE.
     void Retire() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     //! Hand tasks to the runner while work is due and fewer than Options::merge_tasks are there.
-    void Schedule() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+    void Schedule() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex);
     //! A task: merges until none is due, then retirement.
-    void Work() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex, !m_set_mutex);
+    void Work() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !m_publish_mutex);
 };
 } // namespace coinsdb
 
