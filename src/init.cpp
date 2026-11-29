@@ -82,6 +82,7 @@
 #include <sync.h>
 #include <tinyformat.h>
 #include <torcontrol.h>
+#include <txdb.h>
 #include <txgraph.h>
 #include <txmempool.h>
 #include <uint256.h>
@@ -191,6 +192,10 @@ static constexpr int MIN_CORE_FDS = MIN_LEVELDB_FDS + NUM_FDS_MESSAGE_CAPTURE;
 //! File descriptors asked of the system beyond the node's other needs, for the
 //! table files the databases keep open (max_open_files of four databases).
 static constexpr int WANTED_DB_TABLE_FDS = 4000;
+//! File descriptors asked of the system for the files of the coins databases,
+//! which hold one for every file they have: that of the chain and that of a
+//! snapshot.
+static constexpr int WANTED_COINS_DB_FDS = 2 * COINSDB_WANTED_FDS;
 
 /**
  * The PID file facilities.
@@ -907,6 +912,8 @@ namespace { // Variables internal to initialization process only
 
 int num_p2p_max_connections;
 int available_fds;
+//! File descriptors a coins database may count on.
+int coins_db_fds;
 ServiceFlags g_local_services = ServiceFlags(NODE_NETWORK_LIMITED | NODE_WITNESS);
 int64_t peer_connect_timeout;
 std::set<BlockFilterType> g_enabled_filter_types;
@@ -1158,7 +1165,7 @@ bool AppInitParameterInteraction(const ArgsManager& args)
                            static_cast<int>(ipc_fds);
 
     // Try raising the FD limit to what the user wants (available_fds may be smaller than the requested amount if this fails)
-    available_fds = RaiseFileDescriptorLimit(static_cast<int>(std::min<int64_t>(total_fds + WANTED_DB_TABLE_FDS, std::numeric_limits<int>::max())));
+    available_fds = RaiseFileDescriptorLimit(static_cast<int>(std::min<int64_t>(total_fds + WANTED_DB_TABLE_FDS + WANTED_COINS_DB_FDS, std::numeric_limits<int>::max())));
     // If we are using select instead of poll, our actual limit may be even smaller
 #ifndef USE_POLL
     available_fds = std::min(FD_SETSIZE, available_fds);
@@ -1183,12 +1190,19 @@ bool AppInitParameterInteraction(const ArgsManager& args)
     if (num_p2p_max_connections < user_p2p_max_connections)
         InitWarning(strprintf(_("Reducing -maxconnections from %d to %d, because of system limitations."), user_p2p_max_connections, num_p2p_max_connections));
 
-    // A database reads its table files with pread() and an open table holds a
-    // file descriptor. The tables get what the minimum above and the connections
-    // leave, so that with select() they too stay below FD_SETSIZE.
-    const int db_table_fds{std::max(0, available_fds - min_required_fds - num_p2p_max_connections - static_cast<int>(max_private))};
+    // The databases get what the minimum above and the connections leave, so
+    // that with select() their files too stay below FD_SETSIZE. A coins
+    // database holds a file descriptor for every file it has and comes first:
+    // with fewer than it asks for it keeps fewer files, at the cost of merging
+    // them more often, down to a count below which it no longer goes by what
+    // it is given. A LevelDB database reads its table files with pread() and
+    // an open table holds a file descriptor; it opens a table beyond the limit
+    // for every read.
+    const int db_fds{std::max(0, available_fds - min_required_fds - num_p2p_max_connections - static_cast<int>(max_private))};
+    coins_db_fds = std::min(db_fds, WANTED_COINS_DB_FDS) / 2;
+    const int db_table_fds{db_fds - 2 * coins_db_fds};
     SetDBOpenTableFileLimit(db_table_fds);
-    LogInfo("The databases keep at most %d table files open", db_table_fds);
+    LogInfo("The databases keep at most %d table files open, a coins database counts on %d file descriptors", db_table_fds, coins_db_fds);
 
     // ********************************************************* Step 3: parameter-to-internal-flags
     if (auto result{init::SetLoggingCategories(args)}; !result) return InitError(util::ErrorString(result));
@@ -1458,6 +1472,7 @@ static ChainstateLoadResult InitAndLoadChainstate(
         .signals = node.validation_signals.get(),
     };
     Assert(ApplyArgsManOptions(args, chainman_opts)); // no error can happen, already checked in AppInitParameterInteraction
+    chainman_opts.coins_view.max_files = coins_db_fds;
     if (!args.GetArg<int64_t>("-blockcache")) chainman_opts.block_cache_bytes = kernel::DefaultBlockCacheBytes(cache_sizes.coins);
     LogInfo("Using %.1f MiB for the block cache", chainman_opts.block_cache_bytes / double(1_MiB));
 

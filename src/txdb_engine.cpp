@@ -49,6 +49,10 @@ constexpr size_t WARN_FLUSH_COINS_COUNT{10'000'000};
 //! The first output index whose bytes in a key of LevelDB's are three: from here on the order of
 //! those keys is not the order of the indexes (IndexOrder()).
 constexpr uint32_t FIRST_LONG_INDEX{16512};
+//! The counts the database merges its delta files down to: with every descriptor it has a use for
+//! (COINSDB_WANTED_FDS), and with too few to go by.
+constexpr int MAX_FILE_CEILING{512};
+constexpr int MIN_FILE_CEILING{16};
 
 coinsdb::Key KeyOf(const COutPoint& outpoint) { return {.txid = outpoint.hash.ToUint256(), .n = outpoint.n}; }
 
@@ -217,6 +221,8 @@ class EngineCoins final : public CoinsDbBackend
     //! The heads (new, old) of a run whose calls so far did not end it. The database on disk is
     //! not there yet; the coins that are read are.
     std::optional<std::pair<uint256, uint256>> m_open_run GUARDED_BY(m_run_mutex);
+    //! The count of delta files the database merges them down to.
+    uint32_t m_file_ceiling{0};
     //! Closed before the pool stops.
     std::unique_ptr<coinsdb::Engine> m_engine;
 
@@ -268,13 +274,17 @@ EngineCoins::EngineCoins(const DBParams& db_params, const CoinsViewOptions& opti
     }
     coinsdb::Options engine_options;
     engine_options.runner = &m_runner;
+    // What the descriptors leave beside the base files, the files of a run and those of merges.
+    engine_options.file_ceiling = std::clamp(options.max_files - (COINSDB_WANTED_FDS - MAX_FILE_CEILING), MIN_FILE_CEILING, MAX_FILE_CEILING);
+    m_file_ceiling = engine_options.file_ceiling;
     // As with LevelDB's values: plain where the caller wants them so.
     if (!db_params.obfuscate) engine_options.obfuscation = std::array<std::byte, Obfuscation::KEY_SIZE>{};
     m_pool.Start(engine_options.merge_tasks);
     m_engine = std::make_unique<coinsdb::Engine>(*m_files, engine_options);
     const coinsdb::Stats stats{m_engine->GetStats()};
-    LogInfo("Opened the coins database: generation %u, %u base files of %.1f MiB, %u delta files of %.1f MiB",
-            stats.generation, stats.base_files, stats.base_bytes / double(1_MiB), stats.delta_files, stats.delta_bytes / double(1_MiB));
+    LogInfo("Opened the coins database: generation %u, %u base files of %.1f MiB, %u delta files of %.1f MiB, merged down to %u",
+            stats.generation, stats.base_files, stats.base_bytes / double(1_MiB), stats.delta_files, stats.delta_bytes / double(1_MiB),
+            engine_options.file_ceiling);
     if (db_params.options.force_compact) m_engine->RequestFullMerge();
 }
 
@@ -413,6 +423,7 @@ std::optional<std::string> EngineCoins::GetProperty(const std::string& property)
     if (property == "coinsdb.base-files") return util::ToString(stats.base_files);
     if (property == "coinsdb.delta-files") return util::ToString(stats.delta_files);
     if (property == "coinsdb.merges") return util::ToString(stats.merges);
+    if (property == "coinsdb.file-ceiling") return util::ToString(m_file_ceiling);
     if (property == "coinsdb.write-calls") return util::ToString(stats.write_calls);
     if (property == "coinsdb.stats") {
         return strprintf("generation %u, base %u files %u bytes, delta %u files %u bytes (%u unlisted, %u listed bytes), memory %u, "

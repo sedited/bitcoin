@@ -26,6 +26,11 @@ class COutPoint;
 class CoinsDbBackend;
 class uint256;
 
+//! The most file descriptors a coins database of pages has a use for: one for each of its 64 base files,
+//! its delta files up to the count it merges them down to at the most (512), and 192 for the delta files
+//! of a run that has not ended and the files its merges write.
+inline constexpr int COINSDB_WANTED_FDS{768};
+
 //! User-controlled performance and debug options.
 struct CoinsViewOptions {
     //! Maximum database write batch size in bytes.
@@ -35,6 +40,9 @@ struct CoinsViewOptions {
     //! The coins are keys of a LevelDB database. Otherwise they are in a coins database of pages
     //! (coinsdb::Engine).
     bool leveldb{true};
+    //! The file descriptors a coins database of pages may count on. It holds one for every file it
+    //! has; with fewer than COINSDB_WANTED_FDS it merges its delta files down to a smaller count.
+    int max_files{COINSDB_WANTED_FDS};
 };
 
 /** CCoinsView backed by the coin database (chainstate/) */

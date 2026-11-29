@@ -266,4 +266,20 @@ BOOST_AUTO_TEST_CASE(batch_write_in_calls)
     for (const auto& [outpoint, coin] : model) BOOST_CHECK(Same(*Assert(db->GetCoin(outpoint)), coin));
 }
 
+// The count of delta files the database merges them down to goes by the file descriptors it may
+// count on, between a least and a most.
+BOOST_AUTO_TEST_CASE(delta_files_by_the_descriptors)
+{
+    const auto ceiling{[&](int max_files) {
+        CCoinsViewDB db{DBParams{.path = "test", .cache_bytes = 1_MiB, .memory_only = true}, CoinsViewOptions{.leveldb = false, .max_files = max_files}};
+        return Property(db, "coinsdb.file-ceiling");
+    }};
+    BOOST_CHECK_EQUAL(Property(*InMemory(/*leveldb=*/false), "coinsdb.file-ceiling"), 512U);
+    BOOST_CHECK_EQUAL(ceiling(COINSDB_WANTED_FDS), 512U);
+    BOOST_CHECK_EQUAL(ceiling(100000), 512U);
+    BOOST_CHECK_EQUAL(ceiling(COINSDB_WANTED_FDS - 100), 412U);
+    BOOST_CHECK_EQUAL(ceiling(272), 16U);
+    BOOST_CHECK_EQUAL(ceiling(0), 16U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
