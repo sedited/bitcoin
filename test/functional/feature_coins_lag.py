@@ -9,7 +9,10 @@ after every connected block up to two blocks behind the tip, so the coins
 database carries a head marker (new tip, written head) for the whole run
 instead of only during a flush. A node with -dbcrashratio aborts inside those
 writes at random. After every crash the node must come back on a consistent
-tip by replaying the blocks between the heads. Blocks accepted after the run
+tip by replaying the blocks between the heads. A run that did not end leaves
+nothing in the coins database of pages: the heads are then those the run
+before left, and there are none where that one wrote up to the tip, so that
+not every crash is followed by a replay. Blocks accepted after the run
 started may not be in the durable block index yet, so the node may come back
 a few blocks behind and the blocks are delivered again, as a peer would; the
 UTXO set must then equal that of a node that never crashed, with reorgs mixed
@@ -105,6 +108,10 @@ class CoinsLagTest(BitcoinTestFramework):
                 self.sync_crashing_node()
         raise AssertionError("node 0 kept crashing in gettxoutsetinfo")
 
+    def replays(self):
+        with open(self.nodes[0].debug_log_path, encoding="utf-8", errors="replace") as debug_log:
+            return debug_log.read().count("Replaying blocks")
+
     def run_test(self):
         crashing, reference = self.nodes
         self.crashes = 0
@@ -113,10 +120,10 @@ class CoinsLagTest(BitcoinTestFramework):
         self.generate(reference, COINBASE_MATURITY + 10, sync_fun=self.no_op)
         self.sync_crashing_node()
 
-        # Six rounds, and further ones while the crash hook has not fired: a run without a crash shows
-        # nothing of the recovery.
+        # Six rounds, and further ones while the crash hook has not fired or no restart has replayed: a run
+        # without them shows nothing of the recovery.
         for round_ in range(60):
-            if round_ >= 6 and self.crashes > 0:
+            if round_ >= 6 and self.crashes > 0 and self.replays() > 0:
                 break
             # A burst of transactions mined into a few blocks, with a two-block reorg every third round.
             for _ in range(15):
@@ -130,15 +137,19 @@ class CoinsLagTest(BitcoinTestFramework):
                     wallet.send_self_transfer(from_node=reference)
             # A reorg round removed two blocks: the new branch must outgrow the old tip to be taken.
             self.generate(reference, 3 if round_ % 3 == 2 else 2, sync_fun=self.no_op)
+            # A second burst in a block on top: the run that writes the first burst out then ends behind the
+            # tip, and the write that follows it is large enough to be interrupted between two heads.
+            for _ in range(15):
+                wallet.send_self_transfer(from_node=reference)
+            self.generate(reference, 1, sync_fun=self.no_op)
             self.sync_crashing_node()
             assert_equal(self.utxo_hash(), reference.gettxoutsetinfo()["hash_serialized_3"])
         self.log.info(f"recovered from {self.crashes} crashes ({self.crashed_on_restart} on restart)")
         assert self.crashes > 0, "the crash hook did not fire in sixty rounds: nothing of the recovery was tested"
-        # A crash inside a write leaves the database between two heads: the restarts replayed from there.
-        with open(crashing.debug_log_path, encoding="utf-8", errors="replace") as debug_log:
-            replays = debug_log.read().count("Replaying blocks")
+        # A crash that found the database between two heads: the restarts replayed from there.
+        replays = self.replays()
         self.log.info(f"the restarts replayed {replays} times")
-        assert replays > 0, "the node crashed inside a write but no restart replayed blocks"
+        assert replays > 0, "no restart replayed blocks in sixty rounds"
 
         # A clean shutdown drains the lag: a restart without the test option finds a consistent database and
         # replays nothing.

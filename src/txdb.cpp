@@ -6,6 +6,7 @@
 #include <txdb.h>
 
 #include <coins.h>
+#include <coinsdb/engine.h>
 #include <txdb_backend.h>
 #include <dbwrapper.h>
 #include <logging/timer.h>
@@ -15,6 +16,7 @@
 #include <uint256.h>
 #include <util/byte_units.h>
 #include <util/check.h>
+#include <util/fs.h>
 #include <util/log.h>
 #include <util/threadnames.h>
 #include <util/vector.h>
@@ -24,7 +26,10 @@
 #include <exception>
 #include <future>
 #include <iterator>
+#include <string>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 static constexpr uint8_t DB_COIN{'C'};
 static constexpr uint8_t DB_BEST_BLOCK{'B'};
@@ -114,10 +119,56 @@ std::unique_ptr<CoinsDbBackend> MakeLevelDbCoins(const DBParams& db_params, cons
     return std::make_unique<LevelDbCoins>(db_params, options);
 }
 
+namespace {
+//! Removes the files of a coins database of pages from the directory. Returns whether they are gone.
+bool RemoveEngineFiles(const fs::path& path)
+{
+    std::error_code error;
+    const fs::file_status status{fs::status(path, error)};
+    // No directory, no files.
+    if (!fs::is_directory(status)) return status.type() == fs::file_type::not_found;
+    error.clear();
+    std::vector<fs::path> files;
+    for (fs::directory_iterator it{path, error}; !error && it != fs::directory_iterator{}; it.increment(error)) {
+        if (coinsdb::IsDatabaseFile(fs::PathToString(it->path().filename()))) files.push_back(it->path());
+    }
+    if (error) return false;
+    for (const fs::path& file : files) {
+        fs::remove(file, error);
+        if (error) return false;
+    }
+    return true;
+}
+
+std::unique_ptr<CoinsDbBackend> MakeBackend(const DBParams& db_params, const CoinsViewOptions& options)
+{
+    if (!options.leveldb) return MakeEngineCoins(db_params, options);
+    if (!db_params.memory_only) {
+        // LevelDB beside a coins database of pages would be a second set of coins in the directory.
+        // The files of that one go where the database is wiped, and nothing is opened otherwise.
+        if (db_params.wipe_data) {
+            if (!RemoveEngineFiles(db_params.path)) throw dbwrapper_error{strprintf("Cannot remove the coins database in %s", fs::PathToString(db_params.path))};
+        } else if (std::error_code error; fs::is_directory(db_params.path, error)) {
+            for (const auto& entry : fs::directory_iterator{db_params.path}) {
+                if (!coinsdb::IsDatabaseFile(fs::PathToString(entry.path().filename()))) continue;
+                throw dbwrapper_error{strprintf("%s holds a coins database that is not one of LevelDB. Restart with -reindex-chainstate to rebuild it.", fs::PathToString(db_params.path))};
+            }
+        }
+    }
+    return MakeLevelDbCoins(db_params, options);
+}
+} // namespace
+
+bool DestroyCoinsDB(const fs::path& path)
+{
+    // LevelDB removes its files and then the directory, if that is empty.
+    return RemoveEngineFiles(path) && DestroyDB(fs::PathToString(path));
+}
+
 CCoinsViewDB::CCoinsViewDB(DBParams db_params, CoinsViewOptions options) :
     m_db_params{std::move(db_params)},
     m_options{std::move(options)},
-    m_backend{m_options.leveldb ? MakeLevelDbCoins(m_db_params, m_options) : MakeEngineCoins(m_db_params, m_options)} { }
+    m_backend{MakeBackend(m_db_params, m_options)} { }
 
 CCoinsViewDB::~CCoinsViewDB()
 {

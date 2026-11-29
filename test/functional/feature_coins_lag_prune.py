@@ -12,7 +12,7 @@ out up to the pruned height, and only then choose and record the files.
 
 First the node is made to crash inside that write (-dbcrashratio=1 aborts at
 the first batch boundary). Nothing may be recorded as pruned at that point:
-the restart replays from the old written head and needs every block above it.
+the restart starts again from the old written head and needs every block above it.
 Then the request is repeated on a node that lags again, the node is killed
 right after the files are gone, and the restart replays the blocks above the
 pruned height.
@@ -60,10 +60,11 @@ class CoinsLagPruneTest(BitcoinTestFramework):
             assert crashed, "the node pruned above its written head without writing the coins out first"
             self.wait_for_node_exit(0, timeout=10 * self.options.timeout_factor)
 
-        self.log.info("The restart replays from the old written head: no block above it was recorded as pruned")
-        with pruning.assert_debug_log([f"Rolling forward to {reference.getbestblockhash()}"]):
-            self.start_node(0, extra_args=PRUNE_ARGS)
-        assert_equal(pruning.getbestblockhash(), reference.getbestblockhash())
+        self.log.info("The restart starts again from the old written head: no block above it was recorded as pruned")
+        # The coins database holds nothing of a run that did not end, so the blocks are connected
+        # again, not replayed.
+        self.start_node(0, extra_args=PRUNE_ARGS)
+        self.wait_until(lambda: pruning.getbestblockhash() == reference.getbestblockhash())
         assert_equal(pruning.getblockchaininfo()["pruneheight"], 0)
         assert_equal(self.utxo_hash(pruning), self.utxo_hash(reference))
 

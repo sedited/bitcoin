@@ -3244,7 +3244,7 @@ public:
         fs::create_directories(m_path);
     }
     ~TemporaryUTXODatabase() {
-        if (!DestroyDB(fs::PathToString(m_path))) {
+        if (!DestroyCoinsDB(m_path)) {
             LogInfo("Failed to clean up temporary UTXO database at %s, please remove it manually.",
                     fs::PathToString(m_path));
         }

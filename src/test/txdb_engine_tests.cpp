@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <coins.h>
+#include <coinsdb/engine.h>
 #include <dbwrapper.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
@@ -44,10 +45,19 @@ struct TxdbEngineTest : BasicTestingSetup {
         return std::make_unique<CCoinsViewDB>(DBParams{.path = "test", .cache_bytes = 1_MiB, .memory_only = true},
                                               CoinsViewOptions{.batch_write_bytes = batch_write_bytes, .leveldb = leveldb});
     }
-    std::unique_ptr<CCoinsViewDB> OnDisk(const std::string& name, bool wipe = false)
+    std::unique_ptr<CCoinsViewDB> OnDisk(const std::string& name, bool wipe = false, bool leveldb = false, uint64_t batch_write_bytes = DEFAULT_DB_CACHE_BATCH)
     {
         return std::make_unique<CCoinsViewDB>(DBParams{.path = m_args.GetDataDirBase() / fs::u8path(name), .cache_bytes = 1_MiB, .wipe_data = wipe},
-                                              CoinsViewOptions{.leveldb = false});
+                                              CoinsViewOptions{.batch_write_bytes = batch_write_bytes, .leveldb = leveldb});
+    }
+    //! The names in the directory that are files of a coins database of pages, and those that are not.
+    std::pair<size_t, size_t> Files(const std::string& name)
+    {
+        std::pair<size_t, size_t> counts{0, 0};
+        for (const auto& entry : fs::directory_iterator{m_args.GetDataDirBase() / fs::u8path(name)}) {
+            ++(coinsdb::IsDatabaseFile(fs::PathToString(entry.path().filename())) ? counts.first : counts.second);
+        }
+        return counts;
     }
 };
 
@@ -280,6 +290,124 @@ BOOST_AUTO_TEST_CASE(delta_files_by_the_descriptors)
     BOOST_CHECK_EQUAL(ceiling(COINSDB_WANTED_FDS - 100), 412U);
     BOOST_CHECK_EQUAL(ceiling(272), 16U);
     BOOST_CHECK_EQUAL(ceiling(0), 16U);
+}
+
+// A LevelDB coins database in the directory is taken over when the database is opened: its coins,
+// in several write calls of one run, and the block it is at. Its files are gone then.
+BOOST_AUTO_TEST_CASE(leveldb_taken_over)
+{
+    const std::string name{"txdb_engine_take_over"};
+    const fs::path dir{m_args.GetDataDirBase() / fs::u8path(name)};
+    std::vector<CoinWrite> writes;
+    for (int i{0}; i < 2000; ++i) writes.push_back({COutPoint{Txid::FromUint256(m_rng.rand256()), uint32_t(m_rng.randrange(8))}, MakeCoin()});
+    const COutPoint later{Txid::FromUint256(m_rng.rand256()), 0};
+    const uint256 a{m_rng.rand256()}, b{m_rng.rand256()};
+    uint256 best_block;
+
+    for (const bool between : {false, true}) {
+        Listed before;
+        {
+            const auto leveldb{OnDisk(name, /*wipe=*/true, /*leveldb=*/true)};
+            leveldb->WriteRun(writes, a, uint256{}, /*final=*/true);
+            // A run that did not reach its block: LevelDB is between the two.
+            if (between) leveldb->WriteRun({{later, MakeCoin()}}, b, a, /*final=*/false);
+            before = Walk(*leveldb, best_block);
+            BOOST_CHECK(best_block == (between ? uint256{} : a));
+        }
+        BOOST_CHECK(fs::exists(dir / "CURRENT"));
+        BOOST_CHECK_EQUAL(Files(name).first, 0U);
+
+        auto db{OnDisk(name, /*wipe=*/false, /*leveldb=*/false, /*batch_write_bytes=*/2000)};
+        BOOST_CHECK_GT(Property(*db, "coinsdb.write-calls"), 5U);
+        for (int reopened{0}; reopened < 2; ++reopened) {
+            BOOST_CHECK_EQUAL(Files(name).second, 0U);
+            BOOST_CHECK(!db->NeedsUpgrade());
+            BOOST_CHECK(db->GetBestBlock() == (between ? uint256{} : a));
+            BOOST_CHECK((db->GetHeadBlocks() == (between ? std::vector<uint256>{b, a} : std::vector<uint256>{})));
+            BOOST_CHECK_EQUAL(db->HaveCoin(later), between);
+            const Listed after{Walk(*db, best_block)};
+            BOOST_CHECK(best_block == (between ? uint256{} : a));
+            BOOST_REQUIRE_EQUAL(after.size(), before.size());
+            for (size_t i{0}; i < after.size(); ++i) {
+                BOOST_REQUIRE(after[i].first == before[i].first);
+                BOOST_REQUIRE(Same(after[i].second, before[i].second));
+            }
+            db.reset();
+            db = OnDisk(name);
+        }
+    }
+}
+
+// The files of a LevelDB database beside coins the database holds are what a take-over left
+// behind, and go. LevelDB does not open beside the database, and removes it where it is to wipe;
+// the database wipes LevelDB's files with its own.
+BOOST_AUTO_TEST_CASE(one_database_in_the_directory)
+{
+    const std::string name{"txdb_engine_one"}, other{"txdb_engine_other"};
+    const fs::path dir{m_args.GetDataDirBase() / fs::u8path(name)};
+    const COutPoint here{Txid::FromUint256(m_rng.rand256()), 0}, there{Txid::FromUint256(m_rng.rand256()), 1};
+    const Coin coin{MakeCoin()};
+    const uint256 a{m_rng.rand256()}, b{m_rng.rand256()};
+
+    auto db{OnDisk(name, /*wipe=*/true)};
+    db->WriteRun({{here, coin}}, a, uint256{}, /*final=*/true);
+    db.reset();
+    OnDisk(other, /*wipe=*/true, /*leveldb=*/true)->WriteRun({{there, coin}}, b, uint256{}, /*final=*/true);
+    for (const auto& entry : fs::directory_iterator{m_args.GetDataDirBase() / fs::u8path(other)}) {
+        fs::copy_file(entry.path(), dir / fs::path{entry.path().filename()}, fs::copy_options::none);
+    }
+    BOOST_CHECK(fs::exists(dir / "CURRENT"));
+
+    BOOST_CHECK_THROW(OnDisk(name, /*wipe=*/false, /*leveldb=*/true), dbwrapper_error);
+    BOOST_CHECK(fs::exists(dir / "CURRENT"));
+    BOOST_CHECK_GT(Files(name).first, 0U);
+
+    db = OnDisk(name);
+    BOOST_CHECK_EQUAL(Files(name).second, 0U);
+    BOOST_CHECK(db->GetBestBlock() == a);
+    BOOST_CHECK(db->HaveCoin(here));
+    BOOST_CHECK(!db->HaveCoin(there));
+    db.reset();
+
+    BOOST_CHECK_THROW(OnDisk(name, /*wipe=*/false, /*leveldb=*/true), dbwrapper_error);
+    db = OnDisk(name, /*wipe=*/true, /*leveldb=*/true);
+    BOOST_CHECK_EQUAL(Files(name).first, 0U);
+    BOOST_CHECK(db->GetBestBlock().IsNull());
+    db->WriteRun({{there, coin}}, b, uint256{}, /*final=*/true);
+    db.reset();
+
+    db = OnDisk(name, /*wipe=*/true);
+    BOOST_CHECK_EQUAL(Files(name).second, 0U);
+    BOOST_CHECK(db->GetBestBlock().IsNull());
+    BOOST_CHECK(!db->HaveCoin(there));
+    db->WriteRun({{here, coin}}, a, uint256{}, /*final=*/true);
+    db.reset();
+
+    // Either kind of database is removed with its directory.
+    BOOST_CHECK(DestroyCoinsDB(dir));
+    BOOST_CHECK(!fs::exists(dir));
+    BOOST_CHECK(DestroyCoinsDB(m_args.GetDataDirBase() / fs::u8path(other)));
+    BOOST_CHECK(!fs::exists(m_args.GetDataDirBase() / fs::u8path(other)));
+    BOOST_CHECK(DestroyCoinsDB(dir));
+}
+
+// A LevelDB database of the format before per-output coins is left as it is, for the node to refuse.
+BOOST_AUTO_TEST_CASE(old_leveldb_left_alone)
+{
+    const std::string name{"txdb_engine_old"};
+    const fs::path dir{m_args.GetDataDirBase() / fs::u8path(name)};
+    {
+        CDBWrapper old{DBParams{.path = dir, .cache_bytes = 1_MiB, .wipe_data = true}};
+        old.Write(std::pair{uint8_t{'c'}, m_rng.rand256()}, uint8_t{0});
+    }
+    for (int opened{0}; opened < 2; ++opened) {
+        const auto db{OnDisk(name)};
+        BOOST_CHECK(db->NeedsUpgrade());
+        BOOST_CHECK(fs::exists(dir / "CURRENT"));
+    }
+    const auto db{OnDisk(name, /*wipe=*/true)};
+    BOOST_CHECK(!db->NeedsUpgrade());
+    BOOST_CHECK_EQUAL(Files(name).second, 0U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

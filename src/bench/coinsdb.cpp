@@ -315,7 +315,7 @@ class LevelDbBackend final : public Backend
 
 public:
     LevelDbBackend(const fs::path& dir, bool wipe)
-        : m_dir{dir}, m_view{DBParams{.path = dir, .cache_bytes = MAX_COINS_DB_CACHE, .memory_only = false, .wipe_data = wipe, .obfuscate = true}, CoinsViewOptions{}} {}
+        : m_dir{dir}, m_view{DBParams{.path = dir, .cache_bytes = MAX_COINS_DB_CACHE, .memory_only = false, .wipe_data = wipe, .obfuscate = true}, CoinsViewOptions{.leveldb = true}} {}
 
     std::string Name() const override { return "leveldb"; }
     // CoinsStore::ShardIndex(): consecutive ranges of the database's keys.

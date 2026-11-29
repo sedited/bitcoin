@@ -134,7 +134,8 @@ class InitTest(BitcoinTestFramework):
                 'startup_args': [],
             },
             {
-                'filepath_glob': 'chainstate/*.ldb',
+                # The files of coins of the coins database: base.<partition>.<number> and delta.<number>
+                'filepath_glob': 'chainstate/[bd]*.[0-9]*',
                 'error_message': 'Error opening coins database.',
                 'startup_args': ['-checklevel=4'],
             },
@@ -165,7 +166,8 @@ class InitTest(BitcoinTestFramework):
                 'startup_args': [],
             },
             {
-                'filepath_glob': 'chainstate/*.ldb',
+                # Both slots of the superblock, which lists the files of coins
+                'filepath_glob': 'chainstate/superblock.*',
                 'error_message': 'Error opening coins database.',
                 'startup_args': [],
             },

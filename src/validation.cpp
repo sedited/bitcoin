@@ -8700,14 +8700,14 @@ Chainstate& ChainstateManager::InitializeChainstate(CTxMemPool* mempool)
     }
 
     std::string path_str = fs::PathToString(db_path);
-    LogInfo("Removing leveldb dir at %s\n", path_str);
+    LogInfo("Removing the coins database dir at %s", path_str);
 
-    // We have to destruct before this call leveldb::DB in order to release the db
-    // lock, otherwise `DestroyDB` will fail. See `leveldb::~DBImpl()`.
-    const bool destroyed = DestroyDB(path_str);
+    // The database is closed before this call: a LevelDB database holds a lock until then, with
+    // which `DestroyDB` would fail. See `leveldb::~DBImpl()`.
+    const bool destroyed = DestroyCoinsDB(db_path);
 
     if (!destroyed) {
-        LogError("leveldb DestroyDB call failed on %s", path_str);
+        LogError("Removing the coins database failed on %s", path_str);
     }
 
     // Datadir should be removed from filesystem; otherwise initialization may detect

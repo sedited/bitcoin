@@ -38,12 +38,17 @@ struct CoinsViewOptions {
     //! If non-zero, randomly exit when the database is flushed with (1/ratio) probability.
     int simulate_crash_ratio{0};
     //! The coins are keys of a LevelDB database. Otherwise they are in a coins database of pages
-    //! (coinsdb::Engine).
-    bool leveldb{true};
+    //! (coinsdb::Engine), which takes the coins of a LevelDB database it finds in its directory
+    //! over when it is opened and removes that one's files.
+    bool leveldb{false};
     //! The file descriptors a coins database of pages may count on. It holds one for every file it
     //! has; with fewer than COINSDB_WANTED_FDS it merges its delta files down to a smaller count.
     int max_files{COINSDB_WANTED_FDS};
 };
+
+//! Removes the files of a coins database of either kind, and the directory if nothing else is in
+//! it. The database is not open. Returns whether the files are gone.
+bool DestroyCoinsDB(const fs::path& path);
 
 /** CCoinsView backed by the coin database (chainstate/) */
 class CCoinsViewDB final : public CCoinsView
