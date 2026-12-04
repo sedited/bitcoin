@@ -5,7 +5,6 @@
 #ifndef BITCOIN_KERNEL_BLOCKMANAGER_OPTS_H
 #define BITCOIN_KERNEL_BLOCKMANAGER_OPTS_H
 
-#include <dbwrapper.h>
 #include <kernel/notifications_interface.h>
 #include <util/fs.h>
 
@@ -16,6 +15,14 @@ class CChainParams;
 namespace kernel {
 
 inline constexpr bool DEFAULT_XOR_BLOCKSDIR{true};
+
+//! Where the block tree store is and how it is opened.
+struct BlockTreeStoreParams {
+    //! The directory of the store (blocks/index/).
+    fs::path path;
+    //! If true, open an empty store, with the reindexing flag set, in place of the one there is.
+    bool wipe_data{false};
+};
 
 /**
  * An options struct for `BlockManager`, more ergonomically referred to as
@@ -28,7 +35,7 @@ struct BlockManagerOpts {
     bool fast_prune{false};
     const fs::path blocks_dir;
     Notifications& notifications;
-    DBParams block_tree_db_params;
+    BlockTreeStoreParams block_tree_db_params;
 };
 
 } // namespace kernel

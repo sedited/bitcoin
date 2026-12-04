@@ -127,11 +127,9 @@ FUZZ_TARGET(block_index, .init = init_block_index)
     block_index.ReadFlag(flag_name, flag_value);
     assert(!flag_value);
 
-    // We should be able to load everything we've previously stored. Note to assert on the
-    // return value we need to make sure all blocks pass the pow check.
-    const auto params{Params().GetConsensus()};
-    const auto inserter = [&](const uint256&) {
-        return blocks.back().get();
-    };
-    WITH_LOCK(::cs_main, assert(block_index.LoadBlockIndexGuts(params, inserter, g_setup->m_interrupt)));
+    // We should be able to read every block and every block file we have previously stored.
+    assert(block_index.ReadBlocks([](const CDiskBlockIndex&) {}));
+    size_t files_read{0};
+    assert(block_index.ReadBlockFiles([&](int, const CBlockFileInfo&) { ++files_read; }));
+    assert(files_read == files_info.size());
 }

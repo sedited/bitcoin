@@ -12,6 +12,7 @@
 #include <flatfile.h>
 #include <hash.h>
 #include <kernel/blockmanager_opts.h>
+#include <kernel/blocktreestore.h>
 #include <kernel/chainparams.h>
 #include <kernel/messagestartchars.h>
 #include <kernel/notifications_interface.h>
@@ -30,6 +31,7 @@
 #include <util/check.h>
 #include <util/expected.h>
 #include <util/fs.h>
+#include <util/fs_helpers.h>
 #include <util/log.h>
 #include <util/obfuscation.h>
 #include <util/overflow.h>
@@ -42,6 +44,7 @@
 #include <validation.h>
 
 #include <cerrno>
+#include <limits>
 #include <compare>
 #include <cstddef>
 #include <cstdio>
@@ -117,50 +120,62 @@ bool BlockTreeDB::ReadFlag(const std::string& name, bool& fValue)
     return true;
 }
 
-bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, std::function<CBlockIndex*(const uint256&)> insertBlockIndex, const util::SignalInterrupt& interrupt)
+bool BlockTreeDB::ReadBlocks(const std::function<void(const CDiskBlockIndex&)>& block)
 {
-    AssertLockHeld(::cs_main);
     std::unique_ptr<CDBIterator> pcursor(NewIterator());
     pcursor->Seek(std::make_pair(DB_BLOCK_INDEX, uint256()));
-
-    // Load m_block_index
     while (pcursor->Valid()) {
-        if (interrupt) return false;
         std::pair<uint8_t, uint256> key;
-        if (pcursor->GetKey(key) && key.first == DB_BLOCK_INDEX) {
-            CDiskBlockIndex diskindex;
-            if (pcursor->GetValue(diskindex)) {
-                // Construct block index object
-                CBlockIndex* pindexNew = insertBlockIndex(diskindex.ConstructBlockHash());
-                pindexNew->pprev          = insertBlockIndex(diskindex.hashPrev);
-                pindexNew->nHeight        = diskindex.nHeight;
-                pindexNew->nFile          = diskindex.nFile;
-                pindexNew->nDataPos       = diskindex.nDataPos;
-                pindexNew->nUndoPos       = diskindex.nUndoPos;
-                pindexNew->nVersion       = diskindex.nVersion;
-                pindexNew->hashMerkleRoot = diskindex.hashMerkleRoot;
-                pindexNew->nTime          = diskindex.nTime;
-                pindexNew->nBits          = diskindex.nBits;
-                pindexNew->nNonce         = diskindex.nNonce;
-                pindexNew->nStatus        = diskindex.nStatus;
-                pindexNew->nTx            = diskindex.nTx;
-
-                if (!CheckProofOfWork(pindexNew->GetBlockHash(), pindexNew->nBits, consensusParams)) {
-                    LogError("%s: CheckProofOfWork failed: %s\n", __func__, pindexNew->ToString());
-                    return false;
-                }
-
-                pcursor->Next();
-            } else {
-                LogError("%s: failed to read value\n", __func__);
-                return false;
-            }
-        } else {
-            break;
+        if (!pcursor->GetKey(key) || key.first != DB_BLOCK_INDEX) return true;
+        CDiskBlockIndex diskindex;
+        if (!pcursor->GetValue(diskindex)) {
+            LogError("%s: failed to read value", __func__);
+            return false;
         }
+        block(diskindex);
+        pcursor->Next();
     }
+    return CameToEnd(__func__);
+}
 
-    return true;
+bool BlockTreeDB::ReadBlockFiles(const std::function<void(int, const CBlockFileInfo&)>& file)
+{
+    std::unique_ptr<CDBIterator> pcursor(NewIterator());
+    pcursor->Seek(std::make_pair(DB_BLOCK_FILES, int{0}));
+    while (pcursor->Valid()) {
+        std::pair<uint8_t, int> key;
+        if (!pcursor->GetKey(key) || key.first != DB_BLOCK_FILES) return true;
+        CBlockFileInfo info;
+        if (!pcursor->GetValue(info)) {
+            LogError("%s: failed to read value", __func__);
+            return false;
+        }
+        file(key.second, info);
+        pcursor->Next();
+    }
+    return CameToEnd(__func__);
+}
+
+bool BlockTreeDB::HoldsChain()
+{
+    std::unique_ptr<CDBIterator> pcursor(NewIterator());
+    for (pcursor->Seek(std::make_pair(DB_BLOCK_INDEX, uint256())); pcursor->Valid(); pcursor->Next()) {
+        std::pair<uint8_t, uint256> key;
+        if (!pcursor->GetKey(key) || key.first != DB_BLOCK_INDEX) return false;
+        CDiskBlockIndex index;
+        if (!pcursor->GetValue(index) || index.nHeight > 0) return true;
+    }
+    return false;
+}
+
+bool BlockTreeDB::CameToEnd(const char* reader)
+{
+    // An iterator ends where the database ends, and where it cannot read on. The key of the last
+    // block file sorts behind the entries of the blocks and of the block files, so an iterator
+    // over those that ended without coming to it did not come to the end of the database.
+    if (!Exists(DB_LAST_BLOCK)) return true;
+    LogError("%s: the database cannot be read to its end", reader);
+    return false;
 }
 
 std::string CBlockFileInfo::ToString() const
@@ -170,6 +185,171 @@ std::string CBlockFileInfo::ToString() const
 } // namespace kernel
 
 namespace node {
+namespace {
+//! The cache of the block index database of an earlier version, for the one time it is read.
+constexpr size_t LEGACY_BLOCK_TREE_DB_CACHE{2 << 20};
+
+//! The record of a block. The file and the positions count only with their status bits, and are
+//! zero in the store without them.
+kernel::BlockTreeBlock BlockRecord(const CBlockIndex& index, const CBlockHeader& header) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    const bool have_data{(index.nStatus & BLOCK_HAVE_DATA) != 0};
+    const bool have_undo{(index.nStatus & BLOCK_HAVE_UNDO) != 0};
+    return {
+        .height = index.nHeight,
+        .status = index.nStatus,
+        .tx_count = index.nTx,
+        .file = have_data || have_undo ? index.nFile : 0,
+        .data_pos = have_data ? index.nDataPos : 0,
+        .undo_pos = have_undo ? index.nUndoPos : 0,
+        .header = header,
+    };
+}
+
+CBlockHeader LegacyHeader(const CDiskBlockIndex& index)
+{
+    CBlockHeader header;
+    header.nVersion = index.nVersion;
+    header.hashPrevBlock = index.hashPrev;
+    header.hashMerkleRoot = index.hashMerkleRoot;
+    header.nTime = index.nTime;
+    header.nBits = index.nBits;
+    header.nNonce = index.nNonce;
+    return header;
+}
+
+kernel::BlockTreeFile FileRecord(int number, const CBlockFileInfo& info)
+{
+    return {
+        .number = uint32_t(number),
+        .blocks = info.nBlocks,
+        .size = info.nSize,
+        .undo_size = info.nUndoSize,
+        .height_first = info.nHeightFirst,
+        .height_last = info.nHeightLast,
+        .time_first = info.nTimeFirst,
+        .time_last = info.nTimeLast,
+    };
+}
+
+CBlockFileInfo FileInfo(const kernel::BlockTreeFile& file)
+{
+    CBlockFileInfo info;
+    info.nBlocks = file.blocks;
+    info.nSize = file.size;
+    info.nUndoSize = file.undo_size;
+    info.nHeightFirst = file.height_first;
+    info.nHeightLast = file.height_last;
+    info.nTimeFirst = file.time_first;
+    info.nTimeLast = file.time_last;
+    return info;
+}
+
+//! Remove the block index database of an earlier version from the directory of the store. Its
+//! CURRENT file goes first, and for good, before anything else of it: without that file there is
+//! no database to open, so from then on the store is what counts. A removal that the power was
+//! cut in is finished by the next open, which finds the LOCK file, the last to go, without it.
+void RemoveLegacyBlockTreeDB(const fs::path& path)
+{
+    if (fs::exists(path / "CURRENT")) {
+        std::error_code error;
+        if (!fs::remove(path / "CURRENT", error)) {
+            throw kernel::BlockTreeStoreError{strprintf("block tree store: the CURRENT file of the database in %s cannot be removed: %s", fs::PathToString(path), error.message())};
+        }
+        DirectoryCommit(path);
+    }
+    if (!DestroyDB(fs::PathToString(path))) {
+        LogWarning("Files of the block index database of an earlier version are left in %s and can be removed by hand", fs::PathToString(path));
+    }
+}
+
+std::unique_ptr<kernel::BlockTreeStore> OpenBlockTreeStore(const kernel::BlockTreeStoreParams& params)
+{
+    const uint64_t store_id{FastRandomContext().rand64()};
+    const bool legacy{fs::exists(params.path / "CURRENT")};
+    bool migrate{legacy && !params.wipe_data};
+    if (migrate && kernel::BlockTreeStore::Exists(params.path)) {
+        // An earlier version started on the store finds no block index of its own, writes one of
+        // the genesis block alone into a database beside the store, and stops: the store is what
+        // counts then. A database with blocks beyond that is carried over: what an earlier version
+        // that reindexed left, which is newer than the store, or what a migration was cut off from.
+        BlockTreeDB db{DBParams{.path = params.path, .cache_bytes = LEGACY_BLOCK_TREE_DB_CACHE}};
+        migrate = db.HoldsChain();
+        if (!migrate) LogWarning("The block index database in %s holds no block beyond the genesis block and is removed; the block tree store beside it is kept", fs::PathToString(params.path));
+    }
+    std::unique_ptr<kernel::BlockTreeStore> store;
+    if (migrate) {
+        LogInfo("Migrating the block index database in %s to the block tree store...", fs::PathToString(params.path));
+        BlockTreeDB db{DBParams{.path = params.path, .cache_bytes = LEGACY_BLOCK_TREE_DB_CACHE}};
+        store = MigrateBlockTreeDB(db, params.path, store_id);
+    } else {
+        // With a wipe the empty store, and its reindexing flag, is on disk before the database of
+        // the earlier version goes.
+        store = std::make_unique<kernel::BlockTreeStore>(params.path, kernel::BlockTreeStore::Options{.wipe = params.wipe_data, .store_id = store_id});
+    }
+    if (legacy || fs::exists(params.path / "LOCK")) RemoveLegacyBlockTreeDB(params.path);
+    return store;
+}
+} // namespace
+
+std::unique_ptr<kernel::BlockTreeStore> MigrateBlockTreeDB(BlockTreeDB& legacy, const fs::path& dir, uint64_t store_id)
+{
+    // What is missing in the database is what it is without it, as it was when the node read it.
+    int last_file{0};
+    legacy.ReadLastBlockFile(last_file);
+    bool pruned{false};
+    legacy.ReadFlag("prunedblockfiles", pruned);
+    bool reindexing{false};
+    legacy.ReadReindexing(reindexing);
+    const kernel::BlockTreeState state{.reindexing = reindexing, .pruned = pruned, .last_file = last_file};
+
+    // Every record, into `batch` if there is one. Throws if the database cannot be read in full.
+    uint32_t blocks{0};
+    uint32_t block_files{0};
+    const auto read{[&](kernel::BlockTreeBatch* batch) {
+        blocks = 0;
+        block_files = 0;
+        bool numbers_fit{true};
+        const bool read{
+            legacy.ReadBlockFiles([&](int number, const CBlockFileInfo& info) {
+                if (number < 0) {
+                    numbers_fit = false;
+                    return;
+                }
+                if (batch) batch->Add(FileRecord(number, info));
+                ++block_files;
+            }) &&
+            legacy.ReadBlocks([&](const CDiskBlockIndex& index) {
+                LOCK(::cs_main);
+                if (batch) batch->Add(BlockRecord(index, LegacyHeader(index)));
+                ++blocks;
+            })};
+        if (!read || !numbers_fit) {
+            throw kernel::BlockTreeStoreError{"block tree store: the block index database of the earlier version cannot be read"};
+        }
+    }};
+    // Read through once before anything is written, so that a database that cannot be read in
+    // full leaves the directory as it was. The records then go to the store as the database hands
+    // them out again, and are not held in memory.
+    read(nullptr);
+    {
+        // In place of any store there is: what a migration left that the power was cut in, or a
+        // store that an earlier version has reindexed past since. The wipe sets the reindexing
+        // flag, which is why that is written last: the store says that the block files are
+        // indexed only once it holds all of the index.
+        kernel::BlockTreeStore store{dir, kernel::BlockTreeStore::Options{.wipe = true, .store_id = store_id}};
+        store.Rewrite([&](kernel::BlockTreeBatch& batch) { read(&batch); }, last_file);
+        store.WritePruned(pruned);
+        store.WriteReindexing(reindexing);
+    }
+    // Opened as at any start, which checks every record that was written.
+    auto store{std::make_unique<kernel::BlockTreeStore>(dir, kernel::BlockTreeStore::Options{.store_id = store_id})};
+    if (store->State() != state) {
+        throw kernel::BlockTreeStoreError{"block tree store: the store does not hold the state of the block index database it was migrated from"};
+    }
+    LogInfo("Migrated %u blocks and %u block files to the block tree store", blocks, block_files);
+    return store;
+}
 
 bool CBlockIndexWorkComparator::operator()(const CBlockIndex* pa, const CBlockIndex* pb) const
 {
@@ -437,13 +617,58 @@ CBlockIndex* BlockManager::InsertBlockIndex(const uint256& hash)
     return pindex;
 }
 
-bool BlockManager::LoadBlockIndex(const std::optional<uint256>& snapshot_blockhash)
+bool BlockManager::ReadBlockTree(std::map<int, CBlockFileInfo>& file_infos)
 {
-    if (!m_block_tree_db->LoadBlockIndexGuts(
-            GetConsensus(), [this](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return this->InsertBlockIndex(hash); }, m_interrupt)) {
+    AssertLockHeld(cs_main);
+    // The store reads on to its end whatever a record turns out to be, so a failure is noted and
+    // the records behind it are passed over.
+    bool failed{false};
+    const auto block{[&](const kernel::BlockTreeBlock& record) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        if (failed) return;
+        if (m_interrupt) {
+            failed = true;
+            return;
+        }
+        // Construct block index object
+        CBlockIndex* pindexNew = InsertBlockIndex(record.header.GetHash());
+        pindexNew->pprev          = InsertBlockIndex(record.header.hashPrevBlock);
+        pindexNew->nHeight        = record.height;
+        pindexNew->nFile          = record.file;
+        pindexNew->nDataPos       = record.data_pos;
+        pindexNew->nUndoPos       = record.undo_pos;
+        pindexNew->nVersion       = record.header.nVersion;
+        pindexNew->hashMerkleRoot = record.header.hashMerkleRoot;
+        pindexNew->nTime          = record.header.nTime;
+        pindexNew->nBits          = record.header.nBits;
+        pindexNew->nNonce         = record.header.nNonce;
+        pindexNew->nStatus        = record.status;
+        pindexNew->nTx            = record.tx_count;
+
+        if (!CheckProofOfWork(pindexNew->GetBlockHash(), pindexNew->nBits, GetConsensus())) {
+            LogError("ReadBlockTree: CheckProofOfWork failed: %s", pindexNew->ToString());
+            failed = true;
+        }
+    }};
+    const auto file{[&](const kernel::BlockTreeFile& record) {
+        if (failed) return;
+        if (record.number > uint32_t(std::numeric_limits<int>::max())) {
+            LogError("ReadBlockTree: block file number %u is out of range", record.number);
+            failed = true;
+            return;
+        }
+        file_infos[int(record.number)] = FileInfo(record);
+    }};
+    try {
+        m_block_tree_db->Load(block, file);
+    } catch (const kernel::BlockTreeStoreError& e) {
+        LogError("%s", e.what());
         return false;
     }
+    return !failed;
+}
 
+bool BlockManager::LoadBlockIndex(const std::optional<uint256>& snapshot_blockhash)
+{
     if (snapshot_blockhash) {
         const std::optional<AssumeutxoData> maybe_au_data = GetParams().AssumeutxoForBlockhash(*snapshot_blockhash);
         if (!maybe_au_data) {
@@ -529,45 +754,65 @@ bool BlockManager::LoadBlockIndex(const std::optional<uint256>& snapshot_blockha
 void BlockManager::WriteBlockIndexDB()
 {
     AssertLockHeld(::cs_main);
-    std::vector<std::pair<int, const CBlockFileInfo*>> vFiles;
-    vFiles.reserve(m_dirty_fileinfo.size());
-    for (std::set<int>::iterator it = m_dirty_fileinfo.begin(); it != m_dirty_fileinfo.end();) {
-        vFiles.emplace_back(*it, &m_blockfile_info[*it]);
-        m_dirty_fileinfo.erase(it++);
+    const int max_blockfile{this->MaxBlockfileNum()};
+    if (m_block_tree_db->RewriteDue(m_block_index.size(), m_blockfile_info.size())) {
+        // The records that were superseded outweigh the ones that count, so the store is written
+        // anew: one record of every block file and of every block, handed to the store as it
+        // writes them.
+        m_dirty_fileinfo.clear();
+        m_dirty_blockindex.clear();
+        LogInfo("Rewriting the block tree store of %u bytes", m_block_tree_db->Length());
+        m_block_tree_db->Rewrite([&](kernel::BlockTreeBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+            for (size_t number{0}; number < m_blockfile_info.size(); ++number) {
+                batch.Add(FileRecord(int(number), m_blockfile_info[number]));
+            }
+            for (const auto& [_, index] : m_block_index) {
+                // An entry that is there only as the parent another one names never had a record,
+                // and a record of it would not load: it has no header.
+                if (index.nBits == 0) continue;
+                batch.Add(BlockRecord(index, index.GetBlockHeader()));
+            }
+        }, max_blockfile);
+        return;
     }
-    std::vector<const CBlockIndex*> vBlocks;
-    vBlocks.reserve(m_dirty_blockindex.size());
-    for (std::set<CBlockIndex*>::iterator it = m_dirty_blockindex.begin(); it != m_dirty_blockindex.end();) {
-        vBlocks.push_back(*it);
-        m_dirty_blockindex.erase(it++);
+    kernel::BlockTreeBatch batch;
+    batch.Reserve(m_dirty_blockindex.size(), m_dirty_fileinfo.size());
+    for (const int number : m_dirty_fileinfo) {
+        batch.Add(FileRecord(number, m_blockfile_info[number]));
     }
-    int max_blockfile{this->MaxBlockfileNum()};
-    m_block_tree_db->WriteBatchSync(vFiles, max_blockfile, vBlocks);
+    for (const CBlockIndex* index : m_dirty_blockindex) {
+        batch.Add(BlockRecord(*index, index->GetBlockHeader()));
+    }
+    m_dirty_fileinfo.clear();
+    m_dirty_blockindex.clear();
+    m_block_tree_db->Write(std::move(batch), max_blockfile);
 }
 
 bool BlockManager::LoadBlockIndexDB(const std::optional<uint256>& snapshot_blockhash)
 {
     AssertLockHeld(::cs_main);
-    if (!LoadBlockIndex(snapshot_blockhash)) {
+    std::map<int, CBlockFileInfo> file_infos;
+    if (!ReadBlockTree(file_infos) || !LoadBlockIndex(snapshot_blockhash)) {
         return false;
     }
-    int max_blockfile_num{0};
+    const kernel::BlockTreeState state{m_block_tree_db->State()};
+    if (state.last_file < 0) {
+        LogError("%s: last block file %i is out of range", __func__, state.last_file);
+        return false;
+    }
+    const int max_blockfile_num{state.last_file};
 
     // Load block file info
-    m_block_tree_db->ReadLastBlockFile(max_blockfile_num);
     m_blockfile_info.resize(max_blockfile_num + 1);
     LogInfo("Loading block index db: last block file = %i", max_blockfile_num);
     for (int nFile = 0; nFile <= max_blockfile_num; nFile++) {
-        m_block_tree_db->ReadBlockFileInfo(nFile, m_blockfile_info[nFile]);
+        if (const auto it{file_infos.find(nFile)}; it != file_infos.end()) m_blockfile_info[nFile] = it->second;
     }
     LogInfo("Loading block index db: last block file info: %s", m_blockfile_info[max_blockfile_num].ToString());
     for (int nFile = max_blockfile_num + 1; true; nFile++) {
-        CBlockFileInfo info;
-        if (m_block_tree_db->ReadBlockFileInfo(nFile, info)) {
-            m_blockfile_info.push_back(info);
-        } else {
-            break;
-        }
+        const auto it{file_infos.find(nFile)};
+        if (it == file_infos.end()) break;
+        m_blockfile_info.push_back(it->second);
     }
 
     // Check presence of blk files
@@ -594,15 +839,24 @@ bool BlockManager::LoadBlockIndexDB(const std::optional<uint256>& snapshot_block
     }
 
     // Check whether we have ever pruned block & undo files
-    m_block_tree_db->ReadFlag("prunedblockfiles", m_have_pruned);
+    if (state.pruned) m_have_pruned = true;
     if (m_have_pruned) {
         LogInfo("Loading block index db: Block files have previously been pruned");
     }
 
     // Check whether we need to continue reindexing
-    bool fReindexing = false;
-    m_block_tree_db->ReadReindexing(fReindexing);
-    if (fReindexing) m_blockfiles_indexed = false;
+    if (state.reindexing) m_blockfiles_indexed = false;
+
+    // A store that holds more superseded records than live ones is written anew here rather than
+    // by a later flush, which the node would wait for.
+    if (m_block_tree_db->RewriteDue(m_block_index.size(), m_blockfile_info.size())) {
+        try {
+            WriteBlockIndexDB();
+        } catch (const kernel::BlockTreeStoreError& e) {
+            LogError("%s", e.what());
+            return false;
+        }
+    }
 
     return true;
 }
@@ -1238,10 +1492,9 @@ BlockManager::BlockManager(const util::SignalInterrupt& interrupt, Options opts)
       m_undo_file_seq{FlatFileSeq{m_opts.blocks_dir, "rev", UNDOFILE_CHUNK_SIZE}},
       m_interrupt{interrupt}
 {
-    m_block_tree_db = std::make_unique<BlockTreeDB>(m_opts.block_tree_db_params);
+    m_block_tree_db = OpenBlockTreeStore(m_opts.block_tree_db_params);
 
     if (m_opts.block_tree_db_params.wipe_data) {
-        m_block_tree_db->WriteReindexing(true);
         m_blockfiles_indexed = false;
         // If we're reindexing in prune mode, wipe away unusable block files and all undo data files
         if (m_prune_mode) {

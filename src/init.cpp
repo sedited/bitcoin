@@ -1239,9 +1239,8 @@ bool AppInitParameterInteraction(const ArgsManager& args)
             .chainparams = chainman_opts_dummy.chainparams,
             .blocks_dir = args.GetBlocksDirPath(),
             .notifications = chainman_opts_dummy.notifications,
-            .block_tree_db_params = DBParams{
+            .block_tree_db_params = kernel::BlockTreeStoreParams{
                 .path = args.GetDataDirNet() / "blocks" / "index",
-                .cache_bytes = 0,
             },
         };
         auto blockman_result{ApplyArgsManOptions(args, blockman_opts_dummy)};
@@ -1439,20 +1438,22 @@ static ChainstateLoadResult InitAndLoadChainstate(
         .chainparams = chainman_opts.chainparams,
         .blocks_dir = args.GetBlocksDirPath(),
         .notifications = chainman_opts.notifications,
-        .block_tree_db_params = DBParams{
+        .block_tree_db_params = kernel::BlockTreeStoreParams{
             .path = args.GetDataDirNet() / "blocks" / "index",
-            .cache_bytes = cache_sizes.block_tree_db,
             .wipe_data = do_reindex,
         },
     };
     Assert(ApplyArgsManOptions(args, blockman_opts)); // no error can happen, already checked in AppInitParameterInteraction
 
     // Creating the chainstate manager internally creates a BlockManager, opens
-    // the blocks tree db, and wipes existing block files in case of a reindex.
+    // the block tree store, and wipes existing block files in case of a reindex.
     // The coinsdb is opened at a later point on LoadChainstate.
     Assert(!node.chainman); // Was reset above
     try {
         node.chainman = std::make_unique<ChainstateManager>(*Assert(node.shutdown_signal), chainman_opts, blockman_opts);
+    } catch (const kernel::BlockTreeStoreError& e) {
+        LogError("%s", e.what());
+        return {ChainstateLoadStatus::FAILURE, _("Error opening block database")};
     } catch (dbwrapper_error& e) {
         LogError("%s", e.what());
         return {ChainstateLoadStatus::FAILURE, _("Error opening block database")};

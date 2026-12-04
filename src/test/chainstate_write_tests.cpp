@@ -131,9 +131,16 @@ BOOST_FIXTURE_TEST_CASE(chainstate_flush_failure_boundary, TestChain100Setup)
     BOOST_CHECK(!flushed && state.IsError());
     BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainstate.GetLastFlushedBlock()), old_flushed);
     BOOST_CHECK(WITH_LOCK(::cs_main, return chainstate.CoinsDB().GetBestBlock()) == old_flushed->GetBlockHash());
-    node::CBlockFileInfo file_info;
-    BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainstate.m_blockman.m_block_tree_db->ReadBlockFileInfo(new_tip->nFile, file_info)));
-    BOOST_CHECK_EQUAL(file_info.nHeightLast, old_flushed->nHeight);
+    std::optional<kernel::BlockTreeFile> file_info;
+    {
+        LOCK(::cs_main);
+        const int tip_file{new_tip->nFile};
+        chainstate.m_blockman.m_block_tree_db->Load(nullptr, [&](const kernel::BlockTreeFile& file) {
+            if (int(file.number) == tip_file) file_info = file;
+        });
+    }
+    BOOST_REQUIRE(file_info);
+    BOOST_CHECK_EQUAL(file_info->height_last, old_flushed->nHeight);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

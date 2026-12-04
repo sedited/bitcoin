@@ -638,6 +638,12 @@ BlockTreeStore::~BlockTreeStore()
     if (m_locked) UnlockDirectory(m_dir, LOCK_NAME);
 }
 
+bool BlockTreeStore::Exists(const fs::path& dir)
+{
+    const Superblock superblock{ReadSlots(dir)};
+    return superblock[0].slot || superblock[1].slot;
+}
+
 void BlockTreeStore::Open()
 {
     std::error_code error;

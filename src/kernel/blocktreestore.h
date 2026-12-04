@@ -203,6 +203,8 @@ public:
      * it does not hold: then nothing was changed.
      */
     BlockTreeStore(fs::path dir, const Options& options);
+    //! Whether a slot of a store holds in the directory `dir`. Reads the slots and nothing else.
+    static bool Exists(const fs::path& dir);
     ~BlockTreeStore();
 
     /**

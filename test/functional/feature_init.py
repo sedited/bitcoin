@@ -129,7 +129,7 @@ class InitTest(BitcoinTestFramework):
 
         deletion_rounds = [
             {
-                'filepath_glob': 'blocks/index/*.ldb',
+                'filepath_glob': 'blocks/index/records.*',
                 'error_message': 'Error opening block database.',
                 'startup_args': [],
             },
@@ -160,8 +160,8 @@ class InitTest(BitcoinTestFramework):
 
         perturbation_rounds = [
             {
-                'filepath_glob': 'blocks/index/*.ldb',
-                'error_message': 'Error loading block database.',
+                'filepath_glob': 'blocks/index/records.*',
+                'error_message': 'Error opening block database.',
                 'startup_args': [],
             },
             {

@@ -10,6 +10,7 @@
 #include <dbwrapper.h>
 #include <flatfile.h>
 #include <kernel/blockmanager_opts.h>
+#include <kernel/blocktreestore.h>
 #include <kernel/chainparams.h>
 #include <kernel/cs_main.h>
 #include <kernel/messagestartchars.h>
@@ -50,6 +51,7 @@ namespace Consensus {
 struct Params;
 }
 namespace util {
+class Files;
 class SignalInterrupt;
 } // namespace util
 
@@ -95,7 +97,11 @@ public:
     }
 };
 
-/** Access to the block database (blocks/index/) */
+/**
+ * The block index database of earlier versions (LevelDB, in blocks/index/). The node reads it
+ * once, to carry what it holds over into the block tree store (node::MigrateBlockTreeDB), and it
+ * is written only by the tests of that.
+ */
 class BlockTreeDB : public CDBWrapper
 {
 public:
@@ -107,14 +113,33 @@ public:
     void ReadReindexing(bool& fReindexing);
     void WriteFlag(const std::string& name, bool fValue);
     bool ReadFlag(const std::string& name, bool& fValue);
-    bool LoadBlockIndexGuts(const Consensus::Params& consensusParams, std::function<CBlockIndex*(const uint256&)> insertBlockIndex, const util::SignalInterrupt& interrupt)
-        EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    //! Hand every block entry to the caller. False if one cannot be read.
+    bool ReadBlocks(const std::function<void(const CDiskBlockIndex&)>& block);
+    //! Hand every block file info, with the number of its file, to the caller. False if one cannot be read.
+    bool ReadBlockFiles(const std::function<void(int, const CBlockFileInfo&)>& file);
+    //! Whether the database holds a block beyond the genesis block, or one it cannot read.
+    bool HoldsChain();
+
+private:
+    //! Whether an iterator that ended came to the end of the database: true if no key that sorts
+    //! behind the entries it read is there.
+    bool CameToEnd(const char* reader);
 };
 } // namespace kernel
 
 namespace node {
 using kernel::CBlockFileInfo;
 using kernel::BlockTreeDB;
+
+/**
+ * Carry what the block index database of an earlier version holds over into a block tree store in
+ * the directory `dir`, in place of any store there is, and open that store.
+ *
+ * The database is only read, and it is what counts until the caller removes it: a migration that the
+ * power was cut in is done again from the start. Throws kernel::BlockTreeStoreError, and
+ * dbwrapper_error if the database cannot be read.
+ */
+std::unique_ptr<kernel::BlockTreeStore> MigrateBlockTreeDB(BlockTreeDB& legacy, const fs::path& dir, uint64_t store_id);
 
 /** The pre-allocation chunk size for blk?????.dat files (since 0.8) */
 inline constexpr uint64_t BLOCKFILE_CHUNK_SIZE{16_MiB};
@@ -199,8 +224,14 @@ private:
     const CChainParams& GetParams() const { return m_opts.chainparams; }
     const Consensus::Params& GetConsensus() const { return m_opts.chainparams.GetConsensus(); }
     /**
-     * Load the blocktree off disk and into memory. Populate certain metadata
-     * per index entry (nStatus, nChainWork, nTimeMax, etc.) as well as peripheral
+     * Read the block tree store: every block into m_block_index, with its proof of work checked,
+     * and the info of every block file into `file_infos`. False if the store, a proof of work or
+     * the number of a block file does not hold, or on an interrupt.
+     */
+    bool ReadBlockTree(std::map<int, CBlockFileInfo>& file_infos) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /**
+     * Populate certain metadata per index entry of the block tree in memory
+     * (nStatus, nChainWork, nTimeMax, etc.) as well as peripheral
      * collections like m_dirty_blockindex.
      */
     bool LoadBlockIndex(const std::optional<uint256>& snapshot_blockhash)
@@ -354,7 +385,7 @@ public:
     std::multimap<CBlockIndex*, CBlockIndex*> m_blocks_unlinked;
     void AddUnlinkedBlock(CBlockIndex* block) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
-    std::unique_ptr<BlockTreeDB> m_block_tree_db GUARDED_BY(::cs_main);
+    std::unique_ptr<kernel::BlockTreeStore> m_block_tree_db GUARDED_BY(::cs_main);
 
     void WriteBlockIndexDB() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool LoadBlockIndexDB(const std::optional<uint256>& snapshot_blockhash)

@@ -26,6 +26,7 @@ add_executable(test_bitcoin
   blockfilter_tests.cpp
   blockmanager_tests.cpp
   blockpolicyestimator_tests.cpp
+  blocktree_migration_tests.cpp
   blocktreestore_tests.cpp
   bloom_tests.cpp
   bswap_tests.cpp
