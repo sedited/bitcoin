@@ -52,10 +52,15 @@
  * same with nothing in the batch.
  *
  * The store does not lock: one thread at a time. It starts no thread and reads no clock.
+ *
+ * Other processes may read the store while one writes it (BlockTreeReader). They rely on the
+ * order of a write and on nothing else: what a slot says is the store stays as it is for as long
+ * as a slot says so, and a records file goes only after both slots name another.
  */
 namespace kernel {
-//! A records file, open to append to (blocktreestore.cpp).
+//! A records file, open to append to or to read (blocktreestore.cpp).
 class BlockTreeAppendFile;
+class BlockTreeReadFile;
 
 class BlockTreeStoreError : public std::runtime_error
 {
@@ -241,7 +246,8 @@ public:
      * Write what `fill` adds as the first batch of a new records file, publish that file and
      * remove the old one. Whole or not at all, as a write. The records go to the file in parts as
      * `fill` adds them; they are not held in memory. If `fill` throws, nothing is published, and
-     * the store takes no further write.
+     * the store takes no further write. An old file that cannot be removed, as where a reader has
+     * it open, is left for the next open to remove.
      */
     void Rewrite(const Fill& fill, int32_t last_file);
 
@@ -278,6 +284,97 @@ private:
     void Commit(BlockTreeBatch batch, const BlockTreeState& state);
 };
 
+struct BlockTreeReaderOptions {
+    //! How many looks an open or a refresh takes before it gives up. The reader does not wait
+    //! between them: a look that finds the writer in the middle of a write is taken again at once.
+    uint32_t attempts{16};
+};
+
+//! What a refresh found.
+enum class BlockTreeRefresh {
+    Unchanged, //!< the view is the one before, there are no records
+    Appended,  //!< the records are those written since the view before
+    Reloaded,  //!< the records are the whole store, in place of everything handed over before
+};
+
+/**
+ * The store as a process sees it that does not write, beside one that may be writing.
+ *
+ * A reader lists the files and opens them to read, and does nothing else: it takes no lock, and
+ * creates, cuts, removes and publishes nothing. Its view is one published generation, whole: what
+ * a slot said the store was, checked as an open to write checks it, from the header to the
+ * published length at the open and after a rewrite, and from the length of the view before to
+ * the new one at a refresh. A fault in it is an error, as it is to the writer, and so is a store
+ * whose slots do not hold once the looks are used up.
+ *
+ * A view does not change by itself, and stays readable when the writer has moved on: the reader
+ * keeps the records file open, which the writer never changes below a published length. A
+ * rewrite removes that file, or where the system refuses that of an open file, leaves it for a
+ * later open.
+ *
+ * One thread at a time, as the store. An error leaves the reader with the view it had.
+ *
+ * A look at the store, of which an open or a refresh takes as many as it needs:
+ *
+ * - the slots are read twice, slot 0 before slot 1. Where the two readings of one slot agree, that
+ *   slot and the reading of the other between them are the slots as they were at one moment. The
+ *   writer writes one slot at a time, so that the other holds what was published last: the view
+ *   is never older than what was published when the look began. Where both slots changed between
+ *   their readings, or no slot holds, the writer was in the middle of a write, and the look is
+ *   taken again;
+ * - the store is what the slot of the higher generation says, among those that hold, and what an
+ *   open to write refuses of the slots is refused here;
+ * - a generation behind the view is something no write leaves: the newer slot does not hold any
+ *   more. The look is taken again, and the reader does not go back;
+ * - the generation of the view: nothing is read. A later one in the records file of the view: the
+ *   batches since are checked and handed over. Anything else is another records file, or another
+ *   store: the file is opened and checked from its header to the published length, and is the
+ *   view from then on, the file before let go of;
+ * - a records file that is not there was removed by a rewrite after the slots were read, which
+ *   name another by now: the look is taken again.
+ */
+class BlockTreeReader
+{
+public:
+    using Options = BlockTreeReaderOptions;
+    using BlockFn = BlockTreeStore::BlockFn;
+    using FileFn = BlockTreeStore::FileFn;
+
+    //! Take a view of the store in the directory `dir`, which is not created. Throws
+    //! BlockTreeStoreError if there is none to take.
+    explicit BlockTreeReader(fs::path dir, const Options& options = {});
+    ~BlockTreeReader();
+
+    //! Hand every record of the view to the caller, as BlockTreeStore::Load() does.
+    void Load(const BlockFn& block, const FileFn& file) const;
+    /**
+     * Take the view that is published now, which is never an older one, and hand the caller what
+     * it has beyond the view before, in the order it was written; a later record of a block or a
+     * file takes the place of an earlier one. `reloading` is called before the records of a
+     * reload: what was handed over before is to be dropped. Throws BlockTreeStoreError. Records
+     * handed over before a throw are of no view; the next refresh, from the view before, hands
+     * them over again or reloads.
+     */
+    BlockTreeRefresh Refresh(const std::function<void()>& reloading, const BlockFn& block, const FileFn& file);
+
+    const BlockTreeState& State() const { return m_view.state; }
+    uint64_t Generation() const { return m_view.generation; }
+    uint32_t FileNumber() const { return m_view.file_number; }
+    uint64_t Length() const { return m_view.length; }
+    uint64_t StoreId() const { return m_view.store_id; }
+
+private:
+    const fs::path m_dir;
+    const Options m_options;
+    BlockTreeStore::Published m_view;
+    //! The records file of the view, open for as long as it is the view.
+    std::unique_ptr<BlockTreeReadFile> m_records;
+
+    //! One look. Nullopt and the reason if it is to be taken again; nothing was handed over then.
+    std::optional<BlockTreeRefresh> Look(const std::function<void()>& reloading, const BlockFn& block, const FileFn& file, std::string& again);
+    //! Look until there is a view, or the looks are used up.
+    BlockTreeRefresh Find(const std::function<void()>& reloading, const BlockFn& block, const FileFn& file);
+};
 } // namespace kernel
 
 #endif // BITCOIN_KERNEL_BLOCKTREESTORE_H

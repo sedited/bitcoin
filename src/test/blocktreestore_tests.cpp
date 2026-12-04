@@ -14,15 +14,18 @@
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using kernel::BLOCK_TREE_BLOCK_RECORD_SIZE;
@@ -32,6 +35,8 @@ using kernel::BLOCK_TREE_HEADER_SIZE;
 using kernel::BlockTreeBatch;
 using kernel::BlockTreeBlock;
 using kernel::BlockTreeFile;
+using kernel::BlockTreeReader;
+using kernel::BlockTreeRefresh;
 using kernel::BlockTreeState;
 using kernel::BlockTreeStore;
 using kernel::BlockTreeStoreError;
@@ -308,6 +313,58 @@ void CheckRefused(const std::shared_ptr<Disk>& disk, const std::string& reason)
     const Snapshot before{Snap(*disk)};
     BOOST_CHECK_EXCEPTION(OpenStore(disk), BlockTreeStoreError, HasReason{reason});
     BOOST_CHECK(Snap(*disk) == before);
+}
+
+std::unique_ptr<BlockTreeReader> OpenReader(const std::shared_ptr<Disk>& disk)
+{
+    return std::make_unique<BlockTreeReader>(disk->Dir());
+}
+
+Content Read(const BlockTreeReader& reader)
+{
+    Content content;
+    reader.Load([&](const BlockTreeBlock& block) { content.blocks[block.header.nNonce] = block; },
+                [&](const BlockTreeFile& file) { content.files[file.number] = file; });
+    content.state = reader.State();
+    return content;
+}
+
+//! A refresh and what it handed over, in the order it came.
+struct Handed {
+    BlockTreeRefresh kind{BlockTreeRefresh::Unchanged};
+    bool reloading{false};
+    std::vector<BlockTreeBlock> blocks;
+    std::vector<BlockTreeFile> files;
+};
+
+Handed Hand(BlockTreeReader& reader)
+{
+    Handed handed;
+    handed.kind = reader.Refresh([&] {
+        BOOST_CHECK(!handed.reloading && handed.blocks.empty() && handed.files.empty());
+        handed.reloading = true; },
+        [&](const BlockTreeBlock& block) { handed.blocks.push_back(block); },
+        [&](const BlockTreeFile& file) { handed.files.push_back(file); });
+    // A reload is said before its records, and only a reload.
+    BOOST_CHECK_EQUAL(handed.reloading, handed.kind == BlockTreeRefresh::Reloaded);
+    if (handed.kind == BlockTreeRefresh::Unchanged) BOOST_CHECK(handed.blocks.empty() && handed.files.empty());
+    return handed;
+}
+
+//! Take a refresh into `copy`, as a process does that keeps what the reader handed it.
+BlockTreeRefresh Refresh(BlockTreeReader& reader, Content& copy)
+{
+    const Handed handed{Hand(reader)};
+    if (handed.reloading) copy = {};
+    for (const BlockTreeBlock& block : handed.blocks) copy.blocks[block.header.nNonce] = block;
+    for (const BlockTreeFile& file : handed.files) copy.files[file.number] = file;
+    copy.state = reader.State();
+    return handed.kind;
+}
+
+BlockTreeStoreOptions RewritingOpts(bool wipe = false)
+{
+    return {.wipe = wipe, .store_id = STORE_ID, .rewrite_floor = 0};
 }
 
 struct StoreTestingSetup : BasicTestingSetup {
@@ -934,6 +991,265 @@ BOOST_AUTO_TEST_CASE(other_files_and_the_lock)
     // The file the slots name is not there.
     RemoveFile(disk, RECORDS);
     CheckRefused(disk, "records.0, which the slots name, is missing");
+}
+
+BOOST_AUTO_TEST_CASE(reader_views)
+{
+    Content model;
+    const auto disk{Filled(&model)};
+    const auto store{OpenStore(disk)};
+
+    // A reader opens beside the writer, which holds the lock, and another beside that.
+    const auto reader{OpenReader(disk)};
+    const auto second{OpenReader(disk)};
+    BOOST_CHECK(Read(*reader) == model);
+    BOOST_CHECK_EQUAL(reader->Generation(), store->Generation());
+    BOOST_CHECK_EQUAL(reader->Length(), store->Length());
+    BOOST_CHECK_EQUAL(reader->FileNumber(), 0U);
+    BOOST_CHECK_EQUAL(reader->StoreId(), STORE_ID);
+    Content copy{model};
+    BOOST_CHECK(Refresh(*reader, copy) == BlockTreeRefresh::Unchanged);
+
+    // A batch is handed over as it was written, and nothing else with it.
+    Write(*store, model, Further());
+    BOOST_CHECK(Read(*reader) == copy);
+    {
+        const Handed refresh{Hand(*reader)};
+        BOOST_CHECK(refresh.kind == BlockTreeRefresh::Appended);
+        BOOST_CHECK(refresh.blocks == Further().blocks);
+        BOOST_CHECK(refresh.files == Further().files);
+        BOOST_CHECK(Read(*reader) == model);
+        BOOST_CHECK(Refresh(*reader, copy) == BlockTreeRefresh::Unchanged);
+        Apply(copy, Further());
+    }
+
+    // A flag is a batch without records.
+    store->WritePruned(false);
+    model.state.pruned = false;
+    {
+        const Handed refresh{Hand(*reader)};
+        BOOST_CHECK(refresh.kind == BlockTreeRefresh::Appended);
+        BOOST_CHECK(refresh.blocks.empty() && refresh.files.empty());
+        BOOST_CHECK(!reader->State().pruned);
+        copy.state = reader->State();
+    }
+
+    // Several batches come as one refresh.
+    Write(*store, model, First());
+    Write(*store, model, Second());
+    BOOST_CHECK(Refresh(*reader, copy) == BlockTreeRefresh::Appended);
+    BOOST_CHECK(copy == model);
+
+    // After a rewrite the reader has its view until it asks, and then everything anew.
+    store->Rewrite(Everything(model), 3);
+    model.state.last_file = 3;
+    BOOST_CHECK(!disk->Names().empty() && disk->Names().front() == "records.1");
+    BOOST_CHECK(Read(*reader) == copy);
+    Write(*store, model, Further());
+    BOOST_CHECK(Refresh(*reader, copy) == BlockTreeRefresh::Reloaded);
+    BOOST_CHECK(copy == model);
+    BOOST_CHECK_EQUAL(reader->FileNumber(), 1U);
+    BOOST_CHECK(Read(*reader) == model);
+
+    // The reader that did not ask is two generations of the file behind, and gets there as well.
+    store->Rewrite(Everything(model), 4);
+    model.state.last_file = 4;
+    Content other;
+    BOOST_CHECK(Refresh(*second, other) == BlockTreeRefresh::Reloaded);
+    BOOST_CHECK(other == model);
+    BOOST_CHECK_EQUAL(second->FileNumber(), 2U);
+    BOOST_CHECK_EQUAL(second->Generation(), store->Generation());
+}
+
+BOOST_AUTO_TEST_CASE(reader_changes_nothing)
+{
+    // A store with everything an open to write would deal with: a slot that does not hold, a
+    // batch beyond the published length, and a records file that no slot names.
+    Content model;
+    const auto disk{Filled(&model)};
+    Flip(*disk, SLOT_1, 40);
+    {
+        std::vector<std::byte> records{disk->Contents(RECORDS)};
+        disk->SetContents("records.5", records);
+        records.resize(records.size() + 30, std::byte{0x5a});
+        disk->SetContents(RECORDS, std::move(records));
+    }
+    const Snapshot before{Snap(*disk)};
+    {
+        const auto reader{OpenReader(disk)};
+        BOOST_CHECK(Read(*reader) == model);
+        BOOST_CHECK_EQUAL(reader->Length(), FILLED_SIZE);
+        Content copy{model};
+        BOOST_CHECK(Refresh(*reader, copy) == BlockTreeRefresh::Unchanged);
+    }
+    BOOST_CHECK(Snap(*disk) == before);
+    // The lock is free.
+    const auto store{OpenStore(disk)};
+    BOOST_CHECK_EQUAL(store->GetOpening().files_removed, 1U);
+    BOOST_CHECK(store->GetOpening().slot_rewritten);
+    BOOST_CHECK_EQUAL(store->GetOpening().discarded, 30U);
+}
+
+BOOST_AUTO_TEST_CASE(reader_refusals)
+{
+    // No store, no view.
+    BOOST_CHECK_EXCEPTION(OpenReader(NewDisk()), BlockTreeStoreError, HasReason{"no view of the store in 16 looks: neither slot holds: slot 0 is missing, slot 1 is missing"});
+
+    // What an open to write refuses of the published records, a reader refuses.
+    {
+        const auto disk{Filled()};
+        Flip(*disk, RECORDS, (FILLED_FIRST + 10) * 8);
+        BOOST_CHECK_EXCEPTION(OpenReader(disk), BlockTreeStoreError, HasReason{"record checksum mismatch"});
+        BOOST_CHECK_EXCEPTION(OpenStore(disk), BlockTreeStoreError, HasReason{"record checksum mismatch"});
+    }
+    {
+        const auto disk{Filled()};
+        std::vector<std::byte> records{disk->Contents(RECORDS)};
+        records.pop_back();
+        disk->SetContents(RECORDS, std::move(records));
+        BOOST_CHECK_EXCEPTION(OpenReader(disk), BlockTreeStoreError, HasReason{"fewer than the"});
+    }
+    {
+        const auto disk{Filled()};
+        Flip(*disk, RECORDS, 3);
+        BOOST_CHECK_EXCEPTION(OpenReader(disk), BlockTreeStoreError, HasReason{"records.0"});
+    }
+    {
+        const auto disk{Filled()};
+        RemoveFile(disk, RECORDS);
+        BOOST_CHECK_EXCEPTION(OpenReader(disk), BlockTreeStoreError, HasReason{"records.0, which the slots name, is not to be opened"});
+    }
+    {
+        const auto disk{Filled()};
+        ChangeWholeSlot(*disk, SLOT_1, [](kernel::SuperblockSlot& slot) { slot.store_id ^= 1; });
+        BOOST_CHECK_EXCEPTION(OpenReader(disk), BlockTreeStoreError, HasReason{"the slots are of two stores"});
+    }
+    {
+        const auto disk{Filled()};
+        ChangeSlot(*disk, SLOT_0, [](std::byte* payload) { payload[SLOT_VERSION] ^= std::byte{2}; });
+        BOOST_CHECK_EXCEPTION(OpenReader(disk), BlockTreeStoreError, HasReason{"slot 0"});
+    }
+
+    // A fault in what was appended is an error of the refresh, which leaves the view as it was.
+    {
+        Content model;
+        const auto disk{Filled(&model)};
+        const auto reader{OpenReader(disk)};
+        const uint64_t generation{reader->Generation()};
+        Content after{model};
+        Write(*OpenStore(disk), after, Further());
+        Flip(*disk, RECORDS, (FILLED_SIZE + 10) * 8);
+        BOOST_CHECK_EXCEPTION(Hand(*reader), BlockTreeStoreError, HasReason{"record checksum mismatch"});
+        BOOST_CHECK_EQUAL(reader->Generation(), generation);
+        BOOST_CHECK(Read(*reader) == model);
+        Flip(*disk, RECORDS, (FILLED_SIZE + 10) * 8);
+        Content copy{model};
+        BOOST_CHECK(Refresh(*reader, copy) == BlockTreeRefresh::Appended);
+        BOOST_CHECK(copy == after);
+    }
+
+    // The slot of the view does not hold any more, and the other says what the store was before:
+    // a writer would open that, a reader that has seen more does not go back.
+    {
+        Content model;
+        const auto disk{Filled(&model)};
+        const auto reader{OpenReader(disk)};
+        const uint64_t generation{reader->Generation()};
+        Flip(*disk, SLOT_0, 40);
+        BOOST_CHECK_EXCEPTION(Hand(*reader), BlockTreeStoreError, HasReason{"behind generation"});
+        BOOST_CHECK_EQUAL(reader->Generation(), generation);
+        BOOST_CHECK(Read(*reader) == model);
+        BOOST_CHECK_EQUAL(OpenReader(disk)->Generation(), generation - 1);
+    }
+
+    // The slots say something else of the generation of the view.
+    {
+        const auto disk{Filled()};
+        const auto reader{OpenReader(disk)};
+        ChangeSlot(*disk, SLOT_0, [](std::byte* payload) { payload[SLOT_LAST_FILE] ^= std::byte{1}; });
+        BOOST_CHECK_EXCEPTION(Hand(*reader), BlockTreeStoreError, HasReason{"something else of generation"});
+    }
+}
+
+BOOST_AUTO_TEST_CASE(reader_thread_beside_a_writer_thread_in_a_directory)
+{
+    const fs::path directory{m_args.GetDataDirBase() / "blocktree_readers"};
+    constexpr uint32_t WRITES{400};
+
+    std::mutex mutex;
+    std::map<uint64_t, Content> generations;
+    Content content;
+    auto store{std::make_unique<BlockTreeStore>(directory, RewritingOpts())};
+    generations[store->Generation()] = content;
+
+    std::atomic<bool> done{false};
+    std::string error;
+    std::thread writer{[&] {
+        try {
+            for (uint32_t i{0}; i < WRITES; ++i) {
+                const bool rewrite{i % 37 == 36};
+                Change change;
+                if (!rewrite) {
+                    change = {.blocks = {Block(i % 50, i), Block((i * 7) % 50, i + 1)}, .files = {File(i % 5, i)}, .last_file = int32_t(i % 5)};
+                    Apply(content, change);
+                }
+                {
+                    std::unique_lock lock{mutex};
+                    generations[store->Generation() + 1] = content;
+                }
+                if (rewrite) {
+                    store->Rewrite(Everything(content), content.state.last_file);
+                } else {
+                    store->Write(Batch(change), change.last_file);
+                }
+            }
+        } catch (const std::runtime_error& e) {
+            error = e.what();
+        }
+        done = true;
+    }};
+
+    // The reader looks as fast as it can.
+    BlockTreeReader reader{directory};
+    Content copy{Read(reader)};
+    uint64_t generation{reader.Generation()};
+    uint64_t looks{0};
+    uint64_t gave_up{0};
+    std::map<BlockTreeRefresh, uint32_t> kinds;
+    const auto look{[&] {
+        try {
+            ++kinds[Refresh(reader, copy)];
+        } catch (const BlockTreeStoreError& e) {
+            // The writer does not sync for long here, and may be in a write at every look of a
+            // refresh. The reader keeps its view.
+            BOOST_REQUIRE_MESSAGE(HasReason{"no view of the store in 16 looks"}(e), e.what());
+            ++gave_up;
+        }
+        ++looks;
+        BOOST_REQUIRE_GE(reader.Generation(), generation);
+        generation = reader.Generation();
+        Content expected;
+        {
+            std::unique_lock lock{mutex};
+            BOOST_REQUIRE(generations.contains(generation));
+            expected = generations.at(generation);
+        }
+        BOOST_REQUIRE(copy == expected);
+        if (looks % 16 == 0) BOOST_REQUIRE(Read(reader) == copy);
+    }};
+    while (!done) look();
+    writer.join();
+    BOOST_CHECK_EQUAL(error, "");
+    look();
+    BOOST_CHECK_EQUAL(gave_up < looks, true);
+    BOOST_CHECK_EQUAL(reader.Generation(), store->Generation());
+    BOOST_CHECK(copy == content);
+    BOOST_CHECK(Read(reader) == content);
+    BOOST_CHECK_EQUAL(reader.FileNumber(), WRITES / 37);
+    store.reset();
+    BOOST_CHECK(!fs::exists(m_args.GetDataDirBase() / "no_such_directory"));
+    BOOST_CHECK_EXCEPTION(BlockTreeReader{m_args.GetDataDirBase() / "no_such_directory"}, BlockTreeStoreError, HasReason{"neither slot holds: slot 0 is missing, slot 1 is missing"});
+    BOOST_CHECK(!fs::exists(m_args.GetDataDirBase() / "no_such_directory"));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

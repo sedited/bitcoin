@@ -29,7 +29,7 @@
 #include <utility>
 
 namespace kernel {
-//! A file of the store, open to read.
+//! A file of the store, open to read. It stays readable when it loses its name.
 class BlockTreeReadFile
 {
     mutable AutoFile m_file;
@@ -524,8 +524,34 @@ std::optional<BlockTreeStore::Published> ReadCreation(const BlockTreeReadFile& f
     return BlockTreeStore::Published{.store_id = header->store_id, .generation = 1, .file_number = number, .length = commit->end, .state = commit->state};
 }
 
-//! Check the records file from its header to the published length, which its last batch ends on.
+//! Check the batches of a records file from `from` to the published length, which the last of
+//! them ends on. `behind` is the generation of the batch before `from`, where there is one.
 //! Throws BlockTreeStoreError.
+void ScanBatches(const BlockTreeReadFile& file, const BlockTreeStore::Published& published, uint64_t from, std::optional<uint64_t> behind, const BlockTreeStore::BlockFn& block, const BlockTreeStore::FileFn& file_fn)
+{
+    const std::string name{RecordsName(published.file_number)};
+    const uint32_t seed{FileSeed(published.store_id, published.file_number)};
+    Assert(from < published.length);
+    Reader reader{file, from, published.length};
+    std::optional<CommitRecord> last;
+    while (reader.Remaining() > 0) {
+        const uint64_t offset{reader.Position()};
+        Fault fault;
+        const auto commit{ReadBatch(reader, seed, block, file_fn, fault)};
+        if (!commit) throw BlockTreeStoreError{strprintf("block tree store: %s at offset %u: %s", name, fault.offset, fault.reason)};
+        if (behind && commit->generation != *behind + 1) {
+            throw BlockTreeStoreError{strprintf("block tree store: %s at offset %u: a batch of generation %u behind generation %u", name, offset, commit->generation, *behind)};
+        }
+        behind = commit->generation;
+        last = commit;
+    }
+    // The loop ran, and ended on the commit record that the published length ends on.
+    if (Assert(last)->generation != published.generation || last->state != published.state) {
+        throw BlockTreeStoreError{strprintf("block tree store: the commit record at the published length of %s is of generation %u, the slot of generation %u, or their flags differ", name, last->generation, published.generation)};
+    }
+}
+
+//! Check the records file from its header to the published length. Throws BlockTreeStoreError.
 void ScanPublished(const BlockTreeReadFile& file, const BlockTreeStore::Published& published, const BlockTreeStore::BlockFn& block, const BlockTreeStore::FileFn& file_fn)
 {
     const std::string name{RecordsName(published.file_number)};
@@ -541,26 +567,29 @@ void ScanPublished(const BlockTreeReadFile& file, const BlockTreeStore::Publishe
     if (header->store_id != published.store_id || header->file_number != published.file_number) {
         throw BlockTreeStoreError{strprintf("block tree store: %s is file %u of another store or another file of this one", name, header->file_number)};
     }
+    ScanBatches(file, published, BLOCK_TREE_HEADER_SIZE, std::nullopt, block, file_fn);
+}
 
-    const uint32_t seed{FileSeed(published.store_id, published.file_number)};
-    Reader reader{file, BLOCK_TREE_HEADER_SIZE, published.length};
-    std::optional<CommitRecord> last;
-    while (reader.Remaining() > 0) {
-        const uint64_t offset{reader.Position()};
-        Fault fault;
-        const auto commit{ReadBatch(reader, seed, block, file_fn, fault)};
-        if (!commit) throw BlockTreeStoreError{strprintf("block tree store: %s at offset %u: %s", name, fault.offset, fault.reason)};
-        if (last && commit->generation != last->generation + 1) {
-            throw BlockTreeStoreError{strprintf("block tree store: %s at offset %u: a batch of generation %u behind generation %u", name, offset, commit->generation, last->generation)};
-        }
-        last = commit;
-    }
-    // The loop ran, and ended on the commit record that the published length ends on.
-    if (Assert(last)->generation != published.generation || last->state != published.state) {
-        throw BlockTreeStoreError{strprintf("block tree store: the commit record at the published length of %s is of generation %u, the slot of generation %u, or their flags differ", name, last->generation, published.generation)};
+//! Remove a records file that no slot names. One that cannot be removed, as where a reader has it
+//! open, stays until an open removes it.
+bool RemoveUnnamed(const fs::path& dir, uint32_t number)
+{
+    const std::string name{RecordsName(number)};
+    try {
+        Unlink(dir, name);
+        return true;
+    } catch (const BlockTreeStoreError& e) {
+        LogWarning("Block tree store: %s, which no slot names, is left for the next open: %s", name, e.what());
+        return false;
     }
 }
 
+//! Whether two readings of a slot found the same.
+bool SameSlot(const SuperblockRead& a, const SuperblockRead& b)
+{
+    if (a.exists != b.exists || a.slot.has_value() != b.slot.has_value()) return false;
+    return !a.slot || (a.slot->store_id == b.slot->store_id && a.slot->generation == b.slot->generation && a.slot->payload == b.slot->payload);
+}
 } // namespace
 
 void BlockTreeBatch::Reserve(size_t blocks, size_t files)
@@ -750,8 +779,7 @@ void BlockTreeStore::OpenChosen(const OpenView& view)
     // Both slots name the records file now, and it holds: no other can be the store again.
     for (const uint32_t number : view.record_files) {
         if (number == m_published.file_number) continue;
-        Unlink(m_dir, RecordsName(number));
-        ++m_opening.files_removed;
+        if (RemoveUnnamed(m_dir, number)) ++m_opening.files_removed;
     }
     if (m_opening.files_removed > 0) {
         DirectoryCommit(m_dir);
@@ -819,7 +847,7 @@ void BlockTreeStore::OpenWipe(const OpenView& view)
         m_append = WriteNewFile(next, {});
         PublishSlot(next);
         PublishSlot(next);
-        for (const uint32_t number : view.record_files) Unlink(m_dir, RecordsName(number));
+        for (const uint32_t number : view.record_files) RemoveUnnamed(m_dir, number);
     } else {
         // No slot says what the store is, so no slot can switch from it to the new one. The new
         // one is made as a creation is, beside what is there, which is removed once the new
@@ -956,8 +984,104 @@ void BlockTreeStore::Rewrite(const Fill& fill, int32_t last_file)
     // Both slots name the new file before the old one goes.
     PublishSlot(next);
     m_append = std::move(file);
-    Unlink(m_dir, RecordsName(old));
+    RemoveUnnamed(m_dir, old);
     m_writing = false;
 }
 
+BlockTreeReader::BlockTreeReader(fs::path dir, const Options& options)
+    : m_dir{std::move(dir)}, m_options{options}
+{
+    Find({}, {}, {});
+}
+
+BlockTreeReader::~BlockTreeReader() = default;
+
+std::optional<BlockTreeRefresh> BlockTreeReader::Look(const std::function<void()>& reloading, const BlockFn& block, const FileFn& file, std::string& again)
+{
+    Superblock superblock{ReadSlots(m_dir)};
+    const Superblock second{ReadSlots(m_dir)};
+    if (!SameSlot(superblock[0], second[0])) {
+        if (!SameSlot(superblock[1], second[1])) {
+            again = "both slots were written while they were read";
+            return std::nullopt;
+        }
+        // Slot 1 stayed as it was around the second reading of slot 0.
+        superblock[0] = second[0];
+    }
+    if (!superblock[0].slot && !superblock[1].slot) {
+        again = strprintf("neither slot holds: slot 0 %s, slot 1 %s", superblock[0].reason, superblock[1].reason);
+        return std::nullopt;
+    }
+
+    const int chosen{ChooseSlot(superblock)};
+    const SuperblockRead& other{superblock[1 - chosen]};
+    std::string reason;
+    const auto found{DecodePublished(*superblock[chosen].slot, reason)};
+    if (!found) throw BlockTreeStoreError{strprintf("block tree store: slot %d %s", chosen, reason)};
+    if (other.slot) {
+        const auto older{DecodePublished(*other.slot, reason)};
+        if (!older) throw BlockTreeStoreError{strprintf("block tree store: slot %d %s", 1 - chosen, reason)};
+    }
+    const std::string name{RecordsName(found->file_number)};
+
+    if (m_records && found->store_id == m_view.store_id) {
+        if (found->generation < m_view.generation) {
+            again = strprintf("the slots say generation %u, behind generation %u that was read before", found->generation, m_view.generation);
+            return std::nullopt;
+        }
+        if (found->generation == m_view.generation) {
+            if (found->file_number != m_view.file_number || found->length != m_view.length || found->state != m_view.state) {
+                throw BlockTreeStoreError{strprintf("block tree store: the slots say something else of generation %u than was read before", found->generation)};
+            }
+            return BlockTreeRefresh::Unchanged;
+        }
+        if (found->file_number == m_view.file_number) {
+            if (found->length <= m_view.length) {
+                throw BlockTreeStoreError{strprintf("block tree store: generation %u is published with %u bytes of %s, generation %u before it with %u", found->generation, found->length, name, m_view.generation, m_view.length)};
+            }
+            if (m_records->Size() < found->length) {
+                throw BlockTreeStoreError{strprintf("block tree store: %s has %u bytes, fewer than the %u that are published", name, m_records->Size(), found->length)};
+            }
+            ScanBatches(*m_records, *found, m_view.length, m_view.generation, block, file);
+            m_view = *found;
+            return BlockTreeRefresh::Appended;
+        }
+    }
+
+    std::unique_ptr<BlockTreeReadFile> records;
+    try {
+        records = OpenToRead(m_dir, name);
+    } catch (const BlockTreeStoreError& e) {
+        again = strprintf("%s, which the slots name, is not to be opened: %s", name, e.what());
+        return std::nullopt;
+    }
+    if (reloading) reloading();
+    ScanPublished(*records, *found, block, file);
+    m_records = std::move(records);
+    m_view = *found;
+    return BlockTreeRefresh::Reloaded;
+}
+
+BlockTreeRefresh BlockTreeReader::Find(const std::function<void()>& reloading, const BlockFn& block, const FileFn& file)
+{
+    try {
+        std::string again{"no look was taken"};
+        for (uint32_t attempt{0}; attempt < m_options.attempts; ++attempt) {
+            if (const auto kind{Look(reloading, block, file, again)}) return *kind;
+        }
+        throw BlockTreeStoreError{strprintf("block tree store: no view of the store in %u looks: %s", m_options.attempts, again)};
+    } catch (const SuperblockError& e) {
+        throw BlockTreeStoreError{strprintf("block tree store: %s", e.what())};
+    }
+}
+
+void BlockTreeReader::Load(const BlockFn& block, const FileFn& file) const
+{
+    ScanPublished(*m_records, m_view, block, file);
+}
+
+BlockTreeRefresh BlockTreeReader::Refresh(const std::function<void()>& reloading, const BlockFn& block, const FileFn& file)
+{
+    return Find(reloading, block, file);
+}
 } // namespace kernel
