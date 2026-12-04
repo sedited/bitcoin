@@ -215,6 +215,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   kernel/cs_main.cpp
   kernel/disconnected_transactions.cpp
   kernel/mempool_removal_reason.cpp
+  kernel/superblock.cpp
   mapport.cpp
   net.cpp
   net_processing.cpp
@@ -297,6 +298,7 @@ target_link_libraries(bitcoin_node
     bitcoin_util
     $<TARGET_NAME_IF_EXISTS:bitcoin_zmq>
     leveldb
+    crc32c
     minisketch
     univalue
     $<TARGET_NAME_IF_EXISTS:Boost::headers>

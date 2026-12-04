@@ -18,6 +18,7 @@ add_library(bitcoinkernel
   cs_main.cpp
   disconnected_transactions.cpp
   mempool_removal_reason.cpp
+  superblock.cpp
   ../arith_uint256.cpp
   ../chain.cpp
   ../coins.cpp
