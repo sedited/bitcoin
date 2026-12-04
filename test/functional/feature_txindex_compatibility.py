@@ -8,6 +8,7 @@
 
 import shutil
 
+from test_framework.blocktools import COINBASE_MATURITY
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
 from test_framework.wallet import MiniWallet
@@ -16,6 +17,8 @@ class TxIndexTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 2
         self.extra_args = [["-txindex"],["-txindex"]]
+        # The previous release cannot open the block index of the cached chain.
+        self.setup_clean_chain = True
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_previous_releases()
@@ -38,6 +41,7 @@ class TxIndexTest(BitcoinTestFramework):
         node = self.nodes[0]
         legacy_node = self.nodes[1]
         self.wallet = MiniWallet(self.nodes[0])
+        self.generate(self.wallet, COINBASE_MATURITY + 1)
         tx1 = self.wallet.send_self_transfer(from_node=self.nodes[0])
         self.generate(self.nodes[0], 1)
         txId1 = tx1['txid']
