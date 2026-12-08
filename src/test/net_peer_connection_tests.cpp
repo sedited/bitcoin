@@ -21,9 +21,11 @@
 #include <util/chaintype.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <semaphore>
 #include <string>
 #include <vector>
 
@@ -161,6 +163,142 @@ BOOST_FIXTURE_TEST_CASE(test_addnode_getaddednodeinfo_and_connection_detection, 
         peerman->FinalizeNode(*node);
     }
     connman->ClearTestNodes();
+}
+
+BOOST_FIXTURE_TEST_CASE(test_temp_ibd_helper_batch_dial, PeerTest)
+{
+    auto make_loopback_listener = [](const std::string& ip_str) -> std::pair<std::unique_ptr<Sock>, CService> {
+        CService bind_addr{LookupNumeric(ip_str, 0)};
+        if (!bind_addr.IsValid()) return {};
+        auto sock = CreateSockOS(bind_addr.GetSAFamily(), SOCK_STREAM, IPPROTO_TCP);
+        if (!sock) return {};
+        struct sockaddr_storage sa;
+        socklen_t len = sizeof(sa);
+        if (!bind_addr.GetSockAddr(reinterpret_cast<struct sockaddr*>(&sa), &len)) return {};
+        if (sock->Bind(reinterpret_cast<const struct sockaddr*>(&sa), len) != 0) return {};
+        if (sock->Listen(4) != 0) return {};
+        CService bound{GetBindAddress(*sock)};
+        if (!bound.IsValid() || bound.GetPort() == 0) return {};
+        return {std::move(sock), bound};
+    };
+
+    auto [listener1, addr1] = make_loopback_listener("127.0.0.1");
+    BOOST_REQUIRE(listener1 != nullptr);
+
+    // Use a second distinct loopback IPv4 address on Linux, or IPv6 ::1 as fallback.
+    auto [listener2, addr2] = make_loopback_listener("127.0.0.2");
+    if (!listener2) {
+        std::tie(listener2, addr2) = make_loopback_listener("::1");
+    }
+    BOOST_REQUIRE(listener2 != nullptr);
+
+    // Reserve an ephemeral port on a distinct loopback IP and immediately close it so
+    // non-blocking connect() gets connection refused without blocking live dials.
+    CService refused_addr;
+    {
+        auto [tmp_sock, tmp_addr] = make_loopback_listener("127.0.0.3");
+        if (!tmp_sock && addr2.IsIPv4()) {
+            std::tie(tmp_sock, tmp_addr) = make_loopback_listener("::1");
+        }
+        if (!tmp_sock) {
+            std::tie(tmp_sock, tmp_addr) = make_loopback_listener("127.0.0.1");
+        }
+        BOOST_REQUIRE(tmp_sock != nullptr);
+        refused_addr = tmp_addr;
+    }
+
+    auto connman = std::make_unique<ConnmanTestMsg>(0x1337, 0x1337, *m_node.addrman, *m_node.netgroupman, Params());
+    auto peerman = PeerManager::make(*connman, *m_node.addrman, nullptr, *m_node.chainman, *m_node.mempool, *m_node.warnings, {});
+    CConnman::Options opts;
+    opts.m_msgproc = peerman.get();
+    opts.nReceiveFloodSize = DEFAULT_MAXRECEIVEBUFFER * 1000;
+    opts.nSendBufferMaxSize = DEFAULT_MAXSENDBUFFER * 1000;
+    connman->Init(opts);
+
+    std::counting_semaphore<> ibd_sem{4};
+    std::vector<ConnmanTestMsg::TempIBDDialCandidate> candidates;
+    candidates.push_back(ConnmanTestMsg::TempIBDDialCandidate{
+        .addr = CAddress{addr1, ServiceFlags(NODE_NETWORK | NODE_WITNESS)},
+        .grant = CountingSemaphoreGrant<>(ibd_sem, /*fTry=*/true),
+        .use_v2transport = false,
+        .count_failure = false,
+    });
+    candidates.push_back(ConnmanTestMsg::TempIBDDialCandidate{
+        .addr = CAddress{refused_addr, ServiceFlags(NODE_NETWORK | NODE_WITNESS)},
+        .grant = CountingSemaphoreGrant<>(ibd_sem, /*fTry=*/true),
+        .use_v2transport = false,
+        .count_failure = false,
+    });
+    candidates.push_back(ConnmanTestMsg::TempIBDDialCandidate{
+        .addr = CAddress{addr2, ServiceFlags(NODE_NETWORK | NODE_WITNESS | NODE_P2P_V2)},
+        .grant = CountingSemaphoreGrant<>(ibd_sem, /*fTry=*/true),
+        .use_v2transport = true,
+        .count_failure = false,
+    });
+    // Duplicate IP of listener1 must be skipped and release its semaphore grant cleanly.
+    candidates.push_back(ConnmanTestMsg::TempIBDDialCandidate{
+        .addr = CAddress{addr1, ServiceFlags(NODE_NETWORK | NODE_WITNESS)},
+        .grant = CountingSemaphoreGrant<>(ibd_sem, /*fTry=*/true),
+        .use_v2transport = false,
+        .count_failure = false,
+    });
+    for (const auto& cand : candidates) {
+        BOOST_REQUIRE(cand.grant);
+    }
+
+    const size_t connected{connman->DialTempIBDHelpersBatchPublic(candidates, std::chrono::milliseconds{2000})};
+    candidates.clear();
+    BOOST_CHECK_EQUAL(connected, 2U);
+
+    // Both live listeners should have accepted connections and created temporary IBD helper nodes.
+    BOOST_REQUIRE(listener1->Wait(std::chrono::milliseconds{1000}, Sock::RecvEvent));
+    BOOST_CHECK(listener1->Accept(nullptr, nullptr) != nullptr);
+    BOOST_REQUIRE(listener2->Wait(std::chrono::milliseconds{1000}, Sock::RecvEvent));
+    BOOST_CHECK(listener2->Accept(nullptr, nullptr) != nullptr);
+
+    const auto nodes{connman->TestNodes()};
+    BOOST_REQUIRE_EQUAL(nodes.size(), 2U);
+    for (CNode* node : nodes) {
+        BOOST_CHECK(node->IsBlockOnlyConn());
+        BOOST_CHECK(node->IsTempIBDHelperConn());
+        BOOST_CHECK(!node->IsFullOutboundConn());
+    }
+
+    // Two grants belong to the two live helper nodes; the refused and duplicate candidates
+    // must have already released their permits back to ibd_sem.
+    {
+        CountingSemaphoreGrant<> g1(ibd_sem, /*fTry=*/true);
+        CountingSemaphoreGrant<> g2(ibd_sem, /*fTry=*/true);
+        CountingSemaphoreGrant<> g3(ibd_sem, /*fTry=*/true);
+        BOOST_CHECK(g1);
+        BOOST_CHECK(g2);
+        BOOST_CHECK(!g3);
+    }
+
+    // Inactive network must immediately decline dials and release all grants.
+    connman->SetNetworkActive(false);
+    {
+        std::vector<ConnmanTestMsg::TempIBDDialCandidate> inactive_batch;
+        inactive_batch.push_back(ConnmanTestMsg::TempIBDDialCandidate{
+            .addr = CAddress{addr1, ServiceFlags(NODE_NETWORK | NODE_WITNESS)},
+            .grant = CountingSemaphoreGrant<>(ibd_sem, /*fTry=*/true),
+            .use_v2transport = false,
+            .count_failure = false,
+        });
+        BOOST_CHECK_EQUAL(connman->DialTempIBDHelpersBatchPublic(inactive_batch, std::chrono::milliseconds{500}), 0U);
+    }
+
+    for (auto node : connman->TestNodes()) {
+        peerman->FinalizeNode(*node);
+    }
+    connman->ClearTestNodes();
+
+    // All four semaphore permits must now be available again.
+    std::vector<CountingSemaphoreGrant<>> final_grants;
+    for (int i = 0; i < 4; ++i) {
+        final_grants.emplace_back(ibd_sem, /*fTry=*/true);
+        BOOST_CHECK(final_grants.back());
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -2973,6 +2973,8 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         bool anchor = false;
         bool fFeeler = false;
         bool temp_ibd_helper = false;
+        static constexpr int MAX_CONCURRENT_IBD_DIALS{4};
+        int temp_ibd_batch_limit{0};
         std::optional<Network> preferred_net;
 
         // Determine what type of connection to open. Opening
@@ -2995,6 +2997,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
                    nOutboundIBDHelper < ibd_helper_target && nOutboundIBDHelper < nOutboundFullRelay) {
             conn_type = ConnectionType::BLOCK_RELAY;
             temp_ibd_helper = true;
+            temp_ibd_batch_limit = std::min(std::min(ibd_helper_target, nOutboundFullRelay) - nOutboundIBDHelper, MAX_CONCURRENT_IBD_DIALS);
         } else if (nOutboundFullRelay < m_max_outbound_full_relay) {
             // OUTBOUND_FULL_RELAY
         } else if (nOutboundBlockRelay < m_max_outbound_block_relay) {
@@ -3002,6 +3005,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         } else if (nOutboundIBDHelper < ibd_helper_target) {
             conn_type = ConnectionType::BLOCK_RELAY;
             temp_ibd_helper = true;
+            temp_ibd_batch_limit = std::min(ibd_helper_target - nOutboundIBDHelper, MAX_CONCURRENT_IBD_DIALS);
         } else if (GetTryNewOutboundPeer()) {
             // OUTBOUND_FULL_RELAY
         } else if (now > next_extra_block_relay && m_start_extra_block_relay_peers) {
@@ -3053,6 +3057,11 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         const auto current_time{NodeClock::now()};
         int nTries = 0;
         const auto reachable_nets{g_reachable_nets.All()};
+        const int existing_ipv46_netgroup_count{static_cast<int>(outbound_ipv46_peer_netgroups.size())};
+        std::vector<CAddress> ibd_batch_addrs;
+        if (temp_ibd_helper) {
+            ibd_batch_addrs.reserve(static_cast<size_t>(temp_ibd_batch_limit));
+        }
 
         while (!m_interrupt_net->interrupted()) {
             if (anchor) {
@@ -3157,11 +3166,50 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
                 continue;
             }
 
+            if (temp_ibd_helper) {
+                const bool banned_or_discouraged{m_banman && (m_banman->IsDiscouraged(addr) || m_banman->IsBanned(addr))};
+                const bool duplicate_in_batch{std::ranges::any_of(ibd_batch_addrs, [&addr](const CAddress& existing) {
+                    return static_cast<const CNetAddr&>(existing) == static_cast<const CNetAddr&>(addr);
+                })};
+                if (banned_or_discouraged || duplicate_in_batch || AlreadyConnectedToAddress(addr)) {
+                    continue;
+                }
+                if (!addr.IsTor() && !addr.IsI2P() && !addr.IsCJDNS()) {
+                    outbound_ipv46_peer_netgroups.insert(m_netgroupman.GetGroup(addr));
+                }
+                ibd_batch_addrs.push_back(addr);
+                if (static_cast<int>(ibd_batch_addrs.size()) >= temp_ibd_batch_limit) {
+                    break;
+                }
+                continue;
+            }
+
             addrConnect = addr;
             break;
         }
 
-        if (addrConnect.IsValid()) {
+        if (temp_ibd_helper) {
+            if (!ibd_batch_addrs.empty()) {
+                const bool count_failures{(existing_ipv46_netgroup_count + outbound_privacy_network_peers) >= std::min(m_max_automatic_connections - 1, 2)};
+                std::vector<TempIBDDialCandidate> candidates;
+                candidates.reserve(ibd_batch_addrs.size());
+                for (const CAddress& addr : ibd_batch_addrs) {
+                    CountingSemaphoreGrant<> ibd_grant(*semIBDHelpers, /*fTry=*/true);
+                    if (!ibd_grant) break;
+                    const bool use_v2transport(addr.nServices & GetLocalServices() & NODE_P2P_V2);
+                    candidates.push_back(TempIBDDialCandidate{
+                        .addr = addr,
+                        .grant = std::move(ibd_grant),
+                        .use_v2transport = use_v2transport,
+                        .count_failure = count_failures,
+                    });
+                }
+                if (!candidates.empty()) {
+                    grant.Release();
+                    DialTempIBDHelpersBatch(candidates, std::chrono::milliseconds{nConnectTimeout});
+                }
+            }
+        } else if (addrConnect.IsValid()) {
             if (fFeeler) {
                 // Add small amount of random noise before connection to avoid synchronization.
                 if (!m_interrupt_net->sleep_for(rng.rand_uniform_duration<CThreadInterrupt::Clock>(FEELER_SLEEP_WINDOW))) {
@@ -3176,31 +3224,17 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
             // different netgroups in ipv4/ipv6 networks + all peers in Tor/I2P/CJDNS networks.
             // Don't record addrman failure attempts when node is offline. This can be identified since all local
             // network connections (if any) belong in the same netgroup, and the size of `outbound_ipv46_peer_netgroups` would only be 1.
-            const bool count_failures{((int)outbound_ipv46_peer_netgroups.size() + outbound_privacy_network_peers) >= std::min(m_max_automatic_connections - 1, 2)};
+            const bool count_failures{(existing_ipv46_netgroup_count + outbound_privacy_network_peers) >= std::min(m_max_automatic_connections - 1, 2)};
             // Use BIP324 transport when both us and them have NODE_V2_P2P set.
             const bool use_v2transport(addrConnect.nServices & GetLocalServices() & NODE_P2P_V2);
-            if (temp_ibd_helper) {
-                CountingSemaphoreGrant<> ibd_grant(*semIBDHelpers, /*fTry=*/true);
-                if (!ibd_grant) continue;
-                grant.Release();
-                OpenNetworkConnection(/*addrConnect=*/addrConnect,
-                                      /*fCountFailure=*/count_failures,
-                                      /*grant_outbound=*/std::move(ibd_grant),
-                                      /*pszDest=*/nullptr,
-                                      /*conn_type=*/conn_type,
-                                      /*use_v2transport=*/use_v2transport,
-                                      /*proxy_override=*/std::nullopt,
-                                      /*temp_ibd_helper=*/true);
-            } else {
-                OpenNetworkConnection(/*addrConnect=*/addrConnect,
-                                      /*fCountFailure=*/count_failures,
-                                      /*grant_outbound=*/std::move(grant),
-                                      /*pszDest=*/nullptr,
-                                      /*conn_type=*/conn_type,
-                                      /*use_v2transport=*/use_v2transport,
-                                      /*proxy_override=*/std::nullopt,
-                                      /*temp_ibd_helper=*/false);
-            }
+            OpenNetworkConnection(/*addrConnect=*/addrConnect,
+                                  /*fCountFailure=*/count_failures,
+                                  /*grant_outbound=*/std::move(grant),
+                                  /*pszDest=*/nullptr,
+                                  /*conn_type=*/conn_type,
+                                  /*use_v2transport=*/use_v2transport,
+                                  /*proxy_override=*/std::nullopt,
+                                  /*temp_ibd_helper=*/false);
         }
     }
 }
@@ -3380,6 +3414,188 @@ void CConnman::AttachOutboundNode(CNode* pnode, CountingSemaphoreGrant<>&& grant
         pnode->ConnectionTypeAsString().c_str(),
         pnode->ConnectedThroughNetwork(),
         GetNodeCount(ConnectionDirection::Out));
+}
+
+size_t CConnman::DialTempIBDHelpersBatch(std::vector<TempIBDDialCandidate>& candidates,
+                                         std::chrono::milliseconds timeout)
+{
+    AssertLockNotHeld(m_nodes_mutex);
+    AssertLockNotHeld(m_unused_i2p_sessions_mutex);
+
+    if (candidates.empty() || m_interrupt_net->interrupted() || !fNetworkActive) {
+        return 0;
+    }
+
+    struct ActiveDial {
+        TempIBDDialCandidate candidate;
+        std::unique_ptr<Sock> sock;
+        SteadyClock::time_point deadline;
+    };
+
+    std::set<CNetAddr> seen_addrs;
+    std::vector<TempIBDDialCandidate> fallback_candidates;
+    std::vector<ActiveDial> pending;
+    size_t connected_count{0};
+
+    auto finish_connected = [&](std::unique_ptr<Sock> sock, TempIBDDialCandidate& cand) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex) {
+        if (m_interrupt_net->interrupted() || !fNetworkActive || AlreadyConnectedToAddress(cand.addr)) {
+            return;
+        }
+        if (CNode* pnode = CreateOutboundNode(std::move(sock),
+                                              cand.addr,
+                                              /*addr_bind_in=*/{},
+                                              /*pszDest=*/nullptr,
+                                              ConnectionType::BLOCK_RELAY,
+                                              cand.use_v2transport,
+                                              /*proxy_override=*/std::nullopt,
+                                              /*i2p_transient_session=*/nullptr,
+                                              /*temp_ibd_helper=*/true)) {
+            AttachOutboundNode(pnode, std::move(cand.grant));
+            ++connected_count;
+        }
+    };
+
+    for (auto& cand : candidates) {
+        if (m_interrupt_net->interrupted() || !fNetworkActive) break;
+        if (!cand.grant || !cand.addr.IsValid() || IsLocal(cand.addr)) continue;
+        if (m_banman && (m_banman->IsDiscouraged(cand.addr) || m_banman->IsBanned(cand.addr))) continue;
+        if (AlreadyConnectedToAddress(cand.addr) || seen_addrs.contains(cand.addr)) continue;
+        seen_addrs.insert(cand.addr);
+
+        const std::optional<Proxy> use_proxy{GetProxy(cand.addr.GetNetwork())};
+        if (cand.addr.IsI2P() || use_proxy.has_value()) {
+            fallback_candidates.push_back(std::move(cand));
+            continue;
+        }
+
+        LogDebug(BCLog::NET, "trying %s connection (%s) to %s, lastseen=%.1fhrs\n",
+                 cand.use_v2transport ? "v2" : "v1",
+                 ConnectionTypeAsString(ConnectionType::BLOCK_RELAY),
+                 cand.addr.ToStringAddrPort(),
+                 Ticks<HoursDouble>(Now<NodeSeconds>() - cand.addr.nTime));
+
+        auto sock = CreateSock(cand.addr.GetSAFamily(), SOCK_STREAM, IPPROTO_TCP);
+        if (!sock) {
+            LogDebug(BCLog::NET, "Cannot create a socket for connecting to %s", cand.addr.ToStringAddrPort());
+            addrman.get().Attempt(cand.addr, cand.count_failure);
+            continue;
+        }
+
+        if (!IsRealSock(*sock)) {
+            // Mocked socket in tests: fall back to serial OpenNetworkConnection().
+            fallback_candidates.push_back(std::move(cand));
+            continue;
+        }
+
+        struct sockaddr_storage sockaddr;
+        socklen_t len = sizeof(sockaddr);
+        if (!cand.addr.GetSockAddr(reinterpret_cast<struct sockaddr*>(&sockaddr), &len)) {
+            LogDebug(BCLog::NET, "Cannot get sockaddr for %s: unsupported network", cand.addr.ToStringAddrPort());
+            addrman.get().Attempt(cand.addr, cand.count_failure);
+            continue;
+        }
+
+        if (sock->Connect(reinterpret_cast<struct sockaddr*>(&sockaddr), len) == 0) {
+            addrman.get().Attempt(cand.addr, cand.count_failure);
+            finish_connected(std::move(sock), cand);
+            continue;
+        }
+
+        const int err{WSAGetLastError()};
+        if (err == WSAEINPROGRESS || err == WSAEWOULDBLOCK || err == WSAEINVAL) {
+            pending.push_back(ActiveDial{std::move(cand), std::move(sock), SteadyClock::now() + timeout});
+#ifdef WIN32
+        } else if (err == WSAEISCONN) {
+            addrman.get().Attempt(cand.addr, cand.count_failure);
+            finish_connected(std::move(sock), cand);
+#endif
+        } else {
+            LogDebug(BCLog::NET, "connect() to %s failed: %s", cand.addr.ToStringAddrPort(), NetworkErrorString(err));
+            addrman.get().Attempt(cand.addr, cand.count_failure);
+        }
+    }
+
+    while (!pending.empty() && !m_interrupt_net->interrupted() && fNetworkActive) {
+        const auto now{SteadyClock::now()};
+        SteadyClock::time_point earliest_deadline{SteadyClock::time_point::max()};
+        for (auto it = pending.begin(); it != pending.end();) {
+            if (now >= it->deadline) {
+                addrman.get().Attempt(it->candidate.addr, it->candidate.count_failure);
+                LogDebug(BCLog::NET, "connection attempt to %s timed out\n", it->candidate.addr.ToStringAddrPort());
+                it = pending.erase(it);
+            } else {
+                earliest_deadline = std::min(earliest_deadline, it->deadline);
+                ++it;
+            }
+        }
+        if (pending.empty()) break;
+
+        Sock::EventsPerSock events_per_sock;
+        events_per_sock.reserve(pending.size());
+        for (const auto& dial : pending) {
+            // Non-owning aliasing shared_ptr: `pending` keeps every socket alive until
+            // `events_per_sock` is cleared below.
+            std::shared_ptr<const Sock> shared{std::shared_ptr<const Sock>{}, dial.sock.get()};
+            events_per_sock.emplace(std::move(shared), Sock::Events{Sock::SendEvent | Sock::ErrorEvent});
+        }
+
+        const auto remaining_ms{std::chrono::duration_cast<std::chrono::milliseconds>(earliest_deadline - now)};
+        const auto wait_ms{std::clamp(remaining_ms, std::chrono::milliseconds{1}, std::chrono::milliseconds{100})};
+        if (!events_per_sock.begin()->first->WaitMany(wait_ms, events_per_sock)) {
+            LogDebug(BCLog::NET, "WaitMany() for temporary IBD helper dials failed: %s",
+                     NetworkErrorString(WSAGetLastError()));
+            break;
+        }
+
+        std::vector<ActiveDial> completed;
+        for (auto it = pending.begin(); it != pending.end();) {
+            std::shared_ptr<const Sock> key{std::shared_ptr<const Sock>{}, it->sock.get()};
+            const auto ev_it{events_per_sock.find(key)};
+            if (ev_it != events_per_sock.end() && ev_it->second.occurred != 0) {
+                completed.push_back(std::move(*it));
+                it = pending.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        events_per_sock.clear();
+
+        for (auto& dial : completed) {
+            addrman.get().Attempt(dial.candidate.addr, dial.candidate.count_failure);
+
+            int sockerr{0};
+            socklen_t sockerr_len{sizeof(sockerr)};
+            if (dial.sock->GetSockOpt(SOL_SOCKET, SO_ERROR, &sockerr, &sockerr_len) == SOCKET_ERROR) {
+                LogDebug(BCLog::NET, "getsockopt() for %s failed: %s",
+                         dial.candidate.addr.ToStringAddrPort(), NetworkErrorString(WSAGetLastError()));
+                continue;
+            }
+            if (sockerr != 0) {
+                LogDebug(BCLog::NET, "connect() to %s failed after wait: %s",
+                         dial.candidate.addr.ToStringAddrPort(), NetworkErrorString(sockerr));
+                continue;
+            }
+            finish_connected(std::move(dial.sock), dial.candidate);
+        }
+    }
+
+    pending.clear();
+
+    for (auto& cand : fallback_candidates) {
+        if (m_interrupt_net->interrupted() || !fNetworkActive) break;
+        if (OpenNetworkConnection(/*addrConnect=*/cand.addr,
+                                  /*fCountFailure=*/cand.count_failure,
+                                  /*grant_outbound=*/std::move(cand.grant),
+                                  /*pszDest=*/nullptr,
+                                  /*conn_type=*/ConnectionType::BLOCK_RELAY,
+                                  /*use_v2transport=*/cand.use_v2transport,
+                                  /*proxy_override=*/std::nullopt,
+                                  /*temp_ibd_helper=*/true)) {
+            ++connected_count;
+        }
+    }
+
+    return connected_count;
 }
 
 std::optional<Network> CConnman::PrivateBroadcast::PickNetwork(std::optional<Proxy>& proxy) const

@@ -115,6 +115,15 @@ struct ConnmanTestMsg : public CConnman {
 
     CNode* ConnectNodePublic(PeerManager& peerman, const char* pszDest, ConnectionType conn_type)
         EXCLUSIVE_LOCKS_REQUIRED(!m_unused_i2p_sessions_mutex);
+
+    using TempIBDDialCandidate = CConnman::TempIBDDialCandidate;
+
+    size_t DialTempIBDHelpersBatchPublic(std::vector<TempIBDDialCandidate>& candidates,
+                                         std::chrono::milliseconds timeout)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex, !m_unused_i2p_sessions_mutex)
+    {
+        return DialTempIBDHelpersBatch(candidates, timeout);
+    }
 };
 
 inline constexpr ServiceFlags ALL_SERVICE_FLAGS[]{

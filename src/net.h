@@ -1634,6 +1634,13 @@ private:
                        bool temp_ibd_helper = false)
         EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex, !m_unused_i2p_sessions_mutex);
 
+    struct TempIBDDialCandidate {
+        CAddress addr;
+        CountingSemaphoreGrant<> grant;
+        bool use_v2transport{false};
+        bool count_failure{false};
+    };
+
     CNode* CreateOutboundNode(std::unique_ptr<Sock> sock,
                               const CAddress& target_addr,
                               const CService& addr_bind_in,
@@ -1646,6 +1653,16 @@ private:
 
     void AttachOutboundNode(CNode* pnode, CountingSemaphoreGrant<>&& grant_outbound)
         EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
+
+    /**
+     * Concurrently dial direct TCP temporary IBD block-relay helper candidates on
+     * Sock::WaitMany() with per-socket connect deadlines, falling back to serial
+     * OpenNetworkConnection() for proxied, I2P, or mocked-socket targets.
+     * Returns the number of newly attached helper nodes.
+     */
+    size_t DialTempIBDHelpersBatch(std::vector<TempIBDDialCandidate>& candidates,
+                                   std::chrono::milliseconds timeout)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex, !m_unused_i2p_sessions_mutex);
 
     void AddWhitelistPermissionFlags(NetPermissionFlags& flags, std::optional<CNetAddr> addr, const std::vector<NetWhitelistPermissions>& ranges) const;
 
