@@ -4119,7 +4119,11 @@ bool CConnman::Start(CScheduler& scheduler, const Options& connOptions)
     }
 
     // Send and receive from sockets across pinned I/O shards, accepting connections on shard 0.
-    const size_t num_io_shards{static_cast<size_t>(std::clamp(GetNumCores() / 4, 1, 4))};
+    // Bound shard count by both CPU share (cores / 4) and configured outbound slots rather
+    // than a fixed 4-shard ceiling so many-core 10G/100G hosts scale BIP324 I/O without
+    // spawning idle shards past outbound IBD connection concurrency.
+    const size_t outbound_slots{static_cast<size_t>(std::max(1, m_max_outbound_full_relay + m_max_outbound_block_relay + m_max_ibd_block_relay))};
+    const size_t num_io_shards{std::clamp<size_t>(static_cast<size_t>(std::max(1, GetNumCores() / 4)), 1, outbound_slots)};
     m_io_shards.clear();
     m_io_shards.reserve(num_io_shards);
     for (size_t i = 0; i < num_io_shards; ++i) {
