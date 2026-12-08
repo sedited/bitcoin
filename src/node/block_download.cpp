@@ -1,0 +1,975 @@
+// Copyright (c) 2026-present The Bitcoin Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <node/block_download.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <limits>
+
+namespace node {
+
+namespace {
+constexpr std::chrono::microseconds DEFAULT_RTT{std::chrono::milliseconds{100}};
+constexpr std::chrono::microseconds MIN_RTT{std::chrono::milliseconds{1}};
+constexpr double MIN_EST_BLOCK_BYTES{256.0};
+constexpr double MAX_REASONABLE_BPS{2.0 * 1024.0 * 1024.0 * 1024.0}; // 2 GiB/s cap for zero-clock bursts
+constexpr std::chrono::microseconds TEMP_PEER_ROTATE_MIN_AGE{std::chrono::seconds{30}};
+constexpr uint32_t MIN_SILENT_DROPS{4};
+constexpr double SILENT_DROP_EWMA_ALPHA{1.0 / 32.0};
+} // namespace
+
+BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool pruned)
+{
+    BlockDownloadConfig cfg;
+    if (pruned) {
+        cfg.window_blocks = 1024;
+        cfg.max_ahead_bytes = 0; // window_blocks governs prune disk target
+    } else {
+        cfg.max_ahead_bytes = std::max<uint64_t>(256_MiB, static_cast<uint64_t>(block_cache_bytes) * 2);
+        // Derive the height ring size continuously from max_ahead_bytes at a 256 KiB
+        // baseline block size instead of a fixed step ladder, bounded to [1024, 4096]
+        // so small caches preserve Bitcoin Core's 1024-block window and large caches
+        // keep per-pass ring scans bounded.
+        const uint64_t target_blocks{cfg.max_ahead_bytes / (256 * 1024)};
+        cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, 1024, 4096));
+    }
+
+    const uint64_t cache_ref{block_cache_bytes == 0 ? uint64_t{64_MiB} : static_cast<uint64_t>(block_cache_bytes)};
+    cfg.max_global_inflight_bytes = std::clamp<uint64_t>(cache_ref, 32_MiB, 512_MiB);
+    // Size the per-peer byte cap relative to the global in-flight budget (half of global,
+    // floor 32 MiB) and the per-peer block cap to 1/8 of the window so no single peer
+    // starves the pool while fast peers on high-RAM / 10 Gbps hosts scale up to 256 MiB
+    // and 512 blocks rather than hitting an arbitrary 64 MiB / 128-block ceiling.
+    cfg.max_peer_inflight_bytes = std::min(cfg.max_global_inflight_bytes,
+                                           std::max<uint64_t>(32_MiB, cfg.max_global_inflight_bytes / 2));
+    cfg.max_peer_inflight_blocks = std::clamp<int>(cfg.window_blocks / 8, 128, 512);
+    return cfg;
+}
+
+BlockDownloadScheduler::BlockDownloadScheduler(BlockDownloadConfig config)
+    : m_config(config)
+{
+    const size_t ring_size = std::bit_ceil(static_cast<size_t>(std::max(16, m_config.window_blocks)));
+    m_ring.resize(ring_size);
+    m_ring_mask = ring_size - 1;
+}
+
+void BlockDownloadScheduler::SetConfig(BlockDownloadConfig config)
+{
+    const int old_window = m_config.window_blocks;
+    m_config = config;
+    // Release any wire accounting for slots dropped if window shrank.
+    const int keep_end = m_tip_height + std::min(old_window, m_config.window_blocks);
+    for (int h = keep_end + 1; h <= m_tip_height + old_window; ++h) {
+        Slot& old_slot = m_ring[static_cast<size_t>(h) & m_ring_mask];
+        if (old_slot.height == h) ClearSlot(old_slot);
+    }
+
+    const size_t new_size = std::bit_ceil(static_cast<size_t>(std::max(16, m_config.window_blocks)));
+    if (new_size == m_ring.size()) return;
+
+    std::vector<Slot> new_ring(new_size);
+    const size_t new_mask = new_size - 1;
+    for (int h = m_tip_height + 1; h <= keep_end; ++h) {
+        const Slot& old_slot = m_ring[static_cast<size_t>(h) & m_ring_mask];
+        if (old_slot.height == h && old_slot.state != SlotState::EMPTY) {
+            new_ring[static_cast<size_t>(h) & new_mask] = old_slot;
+        }
+    }
+    m_ring = std::move(new_ring);
+    m_ring_mask = new_mask;
+}
+
+BlockDownloadScheduler::Slot& BlockDownloadScheduler::SlotForHeight(int height)
+{
+    return m_ring[static_cast<size_t>(height) & m_ring_mask];
+}
+
+const BlockDownloadScheduler::Slot* BlockDownloadScheduler::FindSlot(int height) const
+{
+    if (height <= m_tip_height || height > m_tip_height + m_config.window_blocks) return nullptr;
+    const Slot& slot = m_ring[static_cast<size_t>(height) & m_ring_mask];
+    if (slot.height != height) return nullptr;
+    return &slot;
+}
+
+BlockDownloadScheduler::Slot& BlockDownloadScheduler::EnsureSlot(int height)
+{
+    Slot& slot = SlotForHeight(height);
+    if (slot.height != height) {
+        if (slot.height != -1) ClearSlot(slot);
+        slot.height = height;
+        slot.state = SlotState::NEEDED;
+        slot.est_bytes = 0;
+        slot.num_owners = 0;
+        slot.received_from = -1;
+    }
+    return slot;
+}
+
+void BlockDownloadScheduler::ClearSlot(Slot& slot)
+{
+    for (uint8_t i = 0; i < slot.num_owners; ++i) {
+        const auto& owner = slot.owners[i];
+        if (owner.on_wire) {
+            if (auto it = m_peers.find(owner.peer_id); it != m_peers.end()) {
+                it->second.on_wire_blocks = std::max(0, it->second.on_wire_blocks - 1);
+                it->second.on_wire_bytes = (it->second.on_wire_bytes >= owner.est_bytes) ? (it->second.on_wire_bytes - owner.est_bytes) : 0;
+                if (it->second.on_wire_blocks == 0) it->second.wire_active_since = std::chrono::microseconds{0};
+            }
+            m_global_inflight_bytes = (m_global_inflight_bytes >= owner.est_bytes) ? (m_global_inflight_bytes - owner.est_bytes) : 0;
+        }
+    }
+    slot = Slot{};
+}
+
+void BlockDownloadScheduler::RemoveOwnerFromSlot(Slot& slot, PeerId id, bool decrement_wire)
+{
+    for (uint8_t i = 0; i < slot.num_owners; ++i) {
+        if (slot.owners[i].peer_id == id) {
+            if (decrement_wire && slot.owners[i].on_wire) {
+                const uint32_t bytes = slot.owners[i].est_bytes;
+                if (auto it = m_peers.find(id); it != m_peers.end()) {
+                    it->second.on_wire_blocks = std::max(0, it->second.on_wire_blocks - 1);
+                    it->second.on_wire_bytes = (it->second.on_wire_bytes >= bytes) ? (it->second.on_wire_bytes - bytes) : 0;
+                    if (it->second.on_wire_blocks == 0) it->second.wire_active_since = std::chrono::microseconds{0};
+                }
+                m_global_inflight_bytes = (m_global_inflight_bytes >= bytes) ? (m_global_inflight_bytes - bytes) : 0;
+            }
+            if (i + 1 < slot.num_owners) {
+                slot.owners[i] = slot.owners[slot.num_owners - 1];
+            }
+            --slot.num_owners;
+            return;
+        }
+    }
+}
+
+void BlockDownloadScheduler::RestoreSlotState(Slot& slot)
+{
+    if (slot.received_from != -1) {
+        slot.state = SlotState::RECEIVED;
+        return;
+    }
+    for (uint8_t i = 0; i < slot.num_owners; ++i) {
+        if (!slot.owners[i].on_wire) {
+            slot.received_from = slot.owners[i].peer_id;
+            slot.state = SlotState::RECEIVED;
+            return;
+        }
+    }
+    slot.state = (slot.num_owners > 0) ? SlotState::IN_FLIGHT : SlotState::NEEDED;
+}
+
+void BlockDownloadScheduler::AddPeer(PeerId id, bool is_temp_ibd_helper, std::chrono::microseconds connected_at)
+{
+    PeerState state;
+    state.id = id;
+    state.is_temp_ibd_helper = is_temp_ibd_helper;
+    state.connected_at = connected_at;
+    state.cur_window_start = connected_at;
+    state.rtt = DEFAULT_RTT;
+    m_peers.insert_or_assign(id, state);
+}
+
+void BlockDownloadScheduler::RemovePeer(PeerId id)
+{
+    const auto it = m_peers.find(id);
+    if (it == m_peers.end()) return;
+
+    const int end_h = m_tip_height + m_config.window_blocks;
+    for (int h = m_tip_height + 1; h <= end_h; ++h) {
+        Slot& slot = SlotForHeight(h);
+        if (slot.height != h) continue;
+        if (slot.state == SlotState::IN_FLIGHT || slot.state == SlotState::RECEIVED) {
+            RemoveOwnerFromSlot(slot, id, /*decrement_wire=*/true);
+            if (slot.received_from == id) {
+                slot.received_from = -1;
+            }
+            RestoreSlotState(slot);
+        }
+    }
+    m_peers.erase(it);
+}
+
+void BlockDownloadScheduler::UpdatePeerRtt(PeerId id, std::chrono::microseconds min_ping)
+{
+    auto it = m_peers.find(id);
+    if (it == m_peers.end()) return;
+    if (min_ping <= std::chrono::microseconds{0} || min_ping == std::chrono::microseconds::max()) return;
+    it->second.rtt = std::max(min_ping, MIN_RTT);
+    it->second.has_rtt = true;
+}
+
+void BlockDownloadScheduler::UpdatePeerChain(PeerId id, int best_height, bool can_serve_blocks, int min_available_height)
+{
+    auto it = m_peers.find(id);
+    if (it == m_peers.end()) return;
+    it->second.best_height = best_height;
+    it->second.can_serve_blocks = can_serve_blocks;
+    it->second.min_available_height = std::max(0, min_available_height);
+}
+
+void BlockDownloadScheduler::SetPeerPausedUntil(PeerId id, std::chrono::microseconds paused_until)
+{
+    auto it = m_peers.find(id);
+    if (it == m_peers.end()) return;
+    it->second.paused_until = paused_until;
+}
+
+void BlockDownloadScheduler::SetPeerStalling(PeerId id, bool stalling)
+{
+    auto it = m_peers.find(id);
+    if (it == m_peers.end()) return;
+    it->second.is_stalling = stalling;
+}
+
+void BlockDownloadScheduler::AdvanceTip(int new_tip_height, uint64_t connected_bytes, std::chrono::microseconds now)
+{
+    if (new_tip_height <= m_tip_height) return;
+
+    const int delta_blocks = new_tip_height - m_tip_height;
+    const int clear_end = std::min(new_tip_height, m_tip_height + m_config.window_blocks);
+    uint64_t bytes = connected_bytes;
+    if (bytes == 0) {
+        const uint64_t fallback = static_cast<uint64_t>(std::max(m_avg_block_bytes, MIN_EST_BLOCK_BYTES));
+        for (int h = m_tip_height + 1; h <= clear_end; ++h) {
+            const Slot& slot = SlotForHeight(h);
+            bytes += (slot.height == h && slot.est_bytes > 0) ? uint64_t{slot.est_bytes} : fallback;
+        }
+        if (new_tip_height > clear_end) {
+            bytes += static_cast<uint64_t>(new_tip_height - clear_end) * fallback;
+        }
+    }
+
+    if (m_last_tip_advance_at != std::chrono::microseconds{0} && now > m_last_tip_advance_at) {
+        const double dt_s = static_cast<double>((now - m_last_tip_advance_at).count()) / 1'000'000.0;
+        const double inst_bps = std::min(static_cast<double>(bytes) / dt_s, MAX_REASONABLE_BPS);
+        const double inst_blocks_ps = static_cast<double>(delta_blocks) / dt_s;
+        if (m_connect_blocks_ps <= 0.0) {
+            m_connect_bps = inst_bps;
+            m_connect_blocks_ps = inst_blocks_ps;
+        } else {
+            m_connect_bps = 0.75 * m_connect_bps + 0.25 * inst_bps;
+            m_connect_blocks_ps = 0.75 * m_connect_blocks_ps + 0.25 * inst_blocks_ps;
+        }
+    }
+    m_last_tip_advance_at = now;
+
+    for (int h = m_tip_height + 1; h <= clear_end; ++h) {
+        Slot& slot = SlotForHeight(h);
+        if (slot.height == h) ClearSlot(slot);
+    }
+    m_tip_height = new_tip_height;
+}
+
+void BlockDownloadScheduler::ResetTip(int new_tip_height)
+{
+    for (Slot& slot : m_ring) {
+        if (slot.height != -1) ClearSlot(slot);
+    }
+    m_tip_height = new_tip_height;
+    m_last_tip_advance_at = std::chrono::microseconds{0};
+}
+
+void BlockDownloadScheduler::MarkBlockStored(int height, uint64_t block_bytes, std::chrono::microseconds now)
+{
+    if (height <= m_tip_height || height > m_tip_height + m_config.window_blocks) return;
+    Slot& slot = EnsureSlot(height);
+    const bool hedge_won_by_other = (slot.num_owners > 1 && slot.received_from != -1);
+    for (uint8_t i = 0; i < slot.num_owners; ++i) {
+        const auto& owner = slot.owners[i];
+        if (owner.on_wire) {
+            if (auto it = m_peers.find(owner.peer_id); it != m_peers.end()) {
+                PeerState& peer = it->second;
+                if (now > std::chrono::microseconds{0}) AccountPeerWireTime(peer, now);
+                peer.on_wire_blocks = std::max(0, peer.on_wire_blocks - 1);
+                peer.on_wire_bytes = (peer.on_wire_bytes >= owner.est_bytes) ? (peer.on_wire_bytes - owner.est_bytes) : 0;
+                if (peer.on_wire_blocks == 0) peer.wire_active_since = std::chrono::microseconds{0};
+                // Bitcoin P2P serves getdata in strict FIFO order. If a primary owner already
+                // delivered more blocks than were queued ahead of this height and still lost the
+                // slot to a hedged peer without delivering it, count that as a silent drop.
+                // Flag the peer once its recent drop fraction alone exceeds the node's global
+                // duplicate budget (hedge_max_dup_fraction).
+                if (hedge_won_by_other && !owner.hedged && slot.received_from != owner.peer_id) {
+                    const uint64_t delivered_since = (peer.samples >= owner.owner_samples_at_req)
+                        ? (peer.samples - owner.owner_samples_at_req)
+                        : 0;
+                    if (delivered_since > static_cast<uint64_t>(owner.queued_ahead_blocks)) {
+                        ++peer.silent_drops;
+                        peer.silent_drop_ewma = (1.0 - SILENT_DROP_EWMA_ALPHA) * peer.silent_drop_ewma + SILENT_DROP_EWMA_ALPHA;
+                        if (peer.silent_drops >= MIN_SILENT_DROPS && peer.silent_drop_ewma > m_config.hedge_max_dup_fraction) {
+                            peer.silent_dropper = true;
+                        }
+                    }
+                }
+            }
+            m_global_inflight_bytes = (m_global_inflight_bytes >= owner.est_bytes) ? (m_global_inflight_bytes - owner.est_bytes) : 0;
+        }
+    }
+    slot.num_owners = 0;
+    slot.received_from = -1;
+    slot.state = SlotState::STORED;
+    if (block_bytes > 0) {
+        slot.est_bytes = static_cast<uint32_t>(std::min<uint64_t>(block_bytes, std::numeric_limits<uint32_t>::max()));
+    }
+}
+
+bool BlockDownloadScheduler::ConsumeSilentDropper(PeerId id)
+{
+    auto it = m_peers.find(id);
+    if (it == m_peers.end() || !it->second.silent_dropper) return false;
+    it->second.silent_dropper = false;
+    it->second.silent_drops = 0;
+    it->second.silent_drop_ewma = 0.0;
+    return true;
+}
+
+void BlockDownloadScheduler::RecordBlockRequested(PeerId id, int height, std::chrono::microseconds now, uint32_t est_bytes, bool hedged)
+{
+    auto peer_it = m_peers.find(id);
+    if (peer_it == m_peers.end()) return;
+    PeerState& peer = peer_it->second;
+
+    if (height <= m_tip_height || height > m_tip_height + m_config.window_blocks) return;
+
+    Slot& slot = EnsureSlot(height);
+    if (slot.state == SlotState::STORED) return;
+
+    for (uint8_t i = 0; i < slot.num_owners; ++i) {
+        if (slot.owners[i].peer_id == id) return;
+    }
+
+    const uint32_t bytes = est_bytes > 0
+        ? est_bytes
+        : static_cast<uint32_t>(std::clamp<double>(m_avg_block_bytes, MIN_EST_BLOCK_BYTES, static_cast<double>(std::numeric_limits<uint32_t>::max())));
+
+    if (slot.num_owners < slot.owners.size()) {
+        if (peer.on_wire_blocks == 0) {
+            peer.active_since = now;
+            peer.wire_active_since = now;
+            peer.delivery_from_request = true;
+        }
+        slot.owners[slot.num_owners++] = InFlightOwner{
+            .peer_id = id,
+            .requested_at = now,
+            .est_bytes = bytes,
+            .owner_samples_at_req = peer.samples,
+            .queued_ahead_blocks = peer.on_wire_blocks,
+            .hedged = hedged,
+            .on_wire = true,
+        };
+        slot.est_bytes = bytes;
+        if (slot.state == SlotState::NEEDED) {
+            slot.state = SlotState::IN_FLIGHT;
+        }
+        ++peer.on_wire_blocks;
+        peer.on_wire_bytes += bytes;
+        m_global_inflight_bytes += bytes;
+        if (hedged) {
+            m_total_hedged_bytes += bytes;
+        }
+    }
+}
+
+void BlockDownloadScheduler::OnBlockReceived(PeerId id, int height, uint64_t block_bytes, std::chrono::microseconds now, bool stored)
+{
+    const double clamped_bytes = std::max(static_cast<double>(block_bytes), MIN_EST_BLOCK_BYTES);
+    if (!m_have_block_size_sample) {
+        m_avg_block_bytes = clamped_bytes;
+        m_have_block_size_sample = true;
+    } else {
+        m_avg_block_bytes = 0.875 * m_avg_block_bytes + 0.125 * clamped_bytes;
+    }
+    m_total_delivered_bytes += block_bytes;
+
+    if (auto peer_it = m_peers.find(id); peer_it != m_peers.end()) {
+        PeerState& peer = peer_it->second;
+        AccountPeerWireTime(peer, now);
+        if (peer.active_since != std::chrono::microseconds{0} && now >= peer.active_since) {
+            auto took = now - peer.active_since;
+            if (peer.delivery_from_request && peer.has_rtt) {
+                took -= std::min(took, peer.rtt);
+            }
+            took = std::max(took, std::chrono::microseconds{1});
+            peer.ewma_delivery_time = (peer.samples == 0)
+                ? took
+                : (3 * peer.ewma_delivery_time + took) / 4;
+        } else if (peer.samples == 0) {
+            peer.ewma_delivery_time = std::chrono::microseconds{1};
+        }
+        peer.ewma_block_bytes = (peer.samples == 0)
+            ? clamped_bytes
+            : (3.0 * peer.ewma_block_bytes + clamped_bytes) / 4.0;
+        ++peer.samples;
+        peer.bytes_delivered += block_bytes;
+        peer.cur_window_bytes += block_bytes;
+        peer.last_delivery_at = now;
+        peer.active_since = now;
+        peer.delivery_from_request = false;
+        peer.is_stalling = false;
+        peer.silent_drop_ewma *= (1.0 - SILENT_DROP_EWMA_ALPHA);
+    }
+
+    if (height <= m_tip_height || height > m_tip_height + m_config.window_blocks) return;
+
+    Slot& slot = EnsureSlot(height);
+    if (slot.state == SlotState::STORED) return;
+
+    for (uint8_t i = 0; i < slot.num_owners; ++i) {
+        if (slot.owners[i].peer_id == id && slot.owners[i].on_wire) {
+            const uint32_t est = slot.owners[i].est_bytes;
+            slot.owners[i].on_wire = false;
+            if (auto peer_it = m_peers.find(id); peer_it != m_peers.end()) {
+                peer_it->second.on_wire_blocks = std::max(0, peer_it->second.on_wire_blocks - 1);
+                peer_it->second.on_wire_bytes = (peer_it->second.on_wire_bytes >= est) ? (peer_it->second.on_wire_bytes - est) : 0;
+                if (peer_it->second.on_wire_blocks == 0) peer_it->second.wire_active_since = std::chrono::microseconds{0};
+            }
+            m_global_inflight_bytes = (m_global_inflight_bytes >= est) ? (m_global_inflight_bytes - est) : 0;
+            break;
+        }
+    }
+    slot.est_bytes = static_cast<uint32_t>(std::min<uint64_t>(block_bytes, std::numeric_limits<uint32_t>::max()));
+    slot.state = SlotState::RECEIVED;
+    slot.received_from = id;
+
+    if (stored) {
+        MarkBlockStored(height, block_bytes, now);
+    }
+}
+
+void BlockDownloadScheduler::OnBlockRequestCancelled(PeerId id, int height)
+{
+    if (height <= m_tip_height || height > m_tip_height + m_config.window_blocks) return;
+    Slot& slot = SlotForHeight(height);
+    if (slot.height != height || slot.state == SlotState::STORED || slot.state == SlotState::EMPTY) return;
+
+    RemoveOwnerFromSlot(slot, id, /*decrement_wire=*/true);
+    if (slot.state == SlotState::RECEIVED && slot.received_from == id) {
+        slot.received_from = -1;
+    }
+    RestoreSlotState(slot);
+}
+
+void BlockDownloadScheduler::AccountPeerWireTime(PeerState& peer, std::chrono::microseconds now)
+{
+    if (peer.on_wire_blocks > 0 && peer.wire_active_since != std::chrono::microseconds{0} && now > peer.wire_active_since) {
+        peer.cur_window_active += (now - peer.wire_active_since);
+        peer.wire_active_since = now;
+    }
+}
+
+double BlockDownloadScheduler::PeerBandwidthBps(const PeerState& peer) const
+{
+    if (peer.samples == 0 || peer.ewma_delivery_time.count() <= 0) return 0.0;
+    const double bps = (peer.ewma_block_bytes * 1'000'000.0) / static_cast<double>(peer.ewma_delivery_time.count());
+    return std::clamp(bps, 1.0, MAX_REASONABLE_BPS);
+}
+
+double BlockDownloadScheduler::PeerGoodputBps(const PeerState& peer, std::chrono::microseconds now) const
+{
+    if (peer.samples == 0) return 0.0;
+    auto active = peer.prev_window_active + peer.cur_window_active;
+    if (peer.on_wire_blocks > 0 && peer.wire_active_since != std::chrono::microseconds{0} && now > peer.wire_active_since) {
+        active += (now - peer.wire_active_since);
+    }
+    const uint64_t bytes = peer.prev_window_bytes + peer.cur_window_bytes;
+    if (active.count() <= 0) return PeerBandwidthBps(peer);
+    if (bytes == 0) return 0.0;
+    const double bps = (static_cast<double>(bytes) * 1'000'000.0) / static_cast<double>(active.count());
+    return std::clamp(bps, 1.0, MAX_REASONABLE_BPS);
+}
+
+bool BlockDownloadScheduler::IsFastTierPeer(const PeerState& peer, double best_peer_bps, std::chrono::microseconds max_fast_rtt) const
+{
+    if (peer.samples == 0) return false;
+    if (best_peer_bps <= 0.0) return true;
+    // Classify the fast tier by steady-state bandwidth rather than RTT + single-block
+    // wire time: pipelined peers pay RTT once per pipeline fill rather than per block,
+    // so adding RTT demotes fast trans-oceanic peers whenever a low-RTT peer delivers
+    // a small block. Cap RTT relative to the node's observed peer set (max_fast_rtt =
+    // max(target_pipeline_time / 2, min_rtt * 2)) so high-RTT Tor peers stay off the
+    // frontier when clearnet peers exist, while Tor-only or high-latency peer sets
+    // still separate fast and slow peers and keep helper rotation active.
+    return peer.rtt <= max_fast_rtt && PeerBandwidthBps(peer) >= best_peer_bps * 0.5;
+}
+
+std::chrono::microseconds BlockDownloadScheduler::SingleBlockEta(const PeerState& peer, uint64_t est_bytes) const
+{
+    if (peer.samples == 0) {
+        // Conservative initial probe ETA scaled from the target pipeline so unknown peers
+        // flow through the same placement_safety * t_need rule as measured peers and
+        // high-RTT peers automatically probe further back in the window.
+        return peer.rtt + m_config.target_pipeline_time / 2;
+    }
+    const double bps = PeerBandwidthBps(peer);
+    const double wire_us = (static_cast<double>(est_bytes) * 1'000'000.0) / bps;
+    const double block_us = static_cast<double>(std::max<int64_t>(peer.ewma_delivery_time.count(), 1));
+    // Take the maximum of byte-scaled delivery time and smoothed per-block time so
+    // tiny blocks do not produce unrealistically tiny ETAs when per-block RTT/overhead dominates.
+    const int64_t delivery_us = static_cast<int64_t>(std::max(wire_us, block_us));
+    return peer.rtt + std::chrono::microseconds{std::max<int64_t>(delivery_us, 1)};
+}
+
+std::chrono::microseconds BlockDownloadScheduler::BatchBlockEta(const PeerState& peer, int extra_blocks, uint64_t extra_bytes) const
+{
+    if (peer.samples == 0) {
+        return peer.rtt + (m_config.target_pipeline_time / 2) * std::max(1, extra_blocks);
+    }
+    const double bps = PeerBandwidthBps(peer);
+    const uint64_t total_bytes = peer.on_wire_bytes + extra_bytes;
+    const int total_blocks = peer.on_wire_blocks + extra_blocks;
+    const double wire_us = (static_cast<double>(total_bytes) * 1'000'000.0) / bps;
+    const double block_us = static_cast<double>(total_blocks) * static_cast<double>(std::max<int64_t>(peer.ewma_delivery_time.count(), 1));
+    return peer.rtt + std::chrono::microseconds{static_cast<int64_t>(std::max(wire_us, block_us))};
+}
+
+int BlockDownloadScheduler::ComputePeerBlockBudget(PeerId id) const
+{
+    const auto it = m_peers.find(id);
+    if (it == m_peers.end()) return 0;
+    const PeerState& peer = it->second;
+    if (peer.samples == 0) return 1;
+
+    const auto pipeline = std::max(m_config.target_pipeline_time, peer.rtt * 2);
+    const int64_t per_block_us = std::max<int64_t>(peer.ewma_delivery_time.count(), 1);
+    const int64_t count = 1 + (pipeline.count() / per_block_us);
+    return static_cast<int>(std::clamp<int64_t>(count, 1, m_config.max_peer_inflight_blocks));
+}
+
+uint64_t BlockDownloadScheduler::ComputePeerByteBudget(PeerId id) const
+{
+    const auto it = m_peers.find(id);
+    if (it == m_peers.end()) return 0;
+    const PeerState& peer = it->second;
+    const uint64_t est_block = static_cast<uint64_t>(std::max(m_avg_block_bytes, MIN_EST_BLOCK_BYTES));
+    if (peer.samples == 0) return std::max(est_block, m_config.max_peer_inflight_bytes);
+
+    const auto pipeline = std::max(m_config.target_pipeline_time, peer.rtt * 2);
+    const double bps = PeerBandwidthBps(peer);
+    const double target_bytes = bps * (static_cast<double>(pipeline.count()) / 1'000'000.0) + static_cast<double>(est_block);
+    const uint64_t clamped = static_cast<uint64_t>(std::min<double>(target_bytes, static_cast<double>(m_config.max_peer_inflight_bytes)));
+    return std::clamp<uint64_t>(clamped, est_block, m_config.max_peer_inflight_bytes);
+}
+
+void BlockDownloadScheduler::ComputeDrainRates(double& drain_bps, double& drain_blocks_ps, double& best_peer_bps, int& known_fast_peers, std::chrono::microseconds& max_fast_rtt, std::chrono::microseconds& min_rtt) const
+{
+    double sum_bps = 0.0;
+    double sum_blocks_ps = 0.0;
+    double best_established_bps = 0.0;
+    double best_any_bps = 0.0;
+    best_peer_bps = 0.0;
+    known_fast_peers = 0;
+    min_rtt = std::chrono::microseconds::max();
+
+    for (const auto& [peer_id, p] : m_peers) {
+        if (!p.can_serve_blocks || p.draining_for_rotation || p.best_height <= m_tip_height || p.samples == 0) continue;
+        min_rtt = std::min(min_rtt, p.rtt);
+    }
+    if (min_rtt == std::chrono::microseconds::max()) {
+        min_rtt = DEFAULT_RTT;
+    }
+    max_fast_rtt = std::max(m_config.target_pipeline_time / 2, min_rtt * 2);
+
+    for (const auto& [peer_id, p] : m_peers) {
+        if (!p.can_serve_blocks || p.draining_for_rotation || p.best_height <= m_tip_height || p.samples == 0) continue;
+        const double bps = PeerBandwidthBps(p);
+        if (p.rtt <= max_fast_rtt) {
+            if (bps > best_any_bps) best_any_bps = bps;
+            if (p.samples >= 2 && bps > best_established_bps) best_established_bps = bps;
+        }
+        sum_bps += bps;
+        sum_blocks_ps += 1'000'000.0 / static_cast<double>(std::max<int64_t>(p.ewma_delivery_time.count(), 1));
+    }
+
+    // Prefer peers with >= 2 samples when anchoring best_peer_bps so a single coalesced
+    // burst on a newly probed peer cannot momentarily raise the fast-tier threshold.
+    best_peer_bps = (best_established_bps > 0.0) ? best_established_bps : best_any_bps;
+    if (best_peer_bps > 0.0) {
+        for (const auto& [peer_id, p] : m_peers) {
+            if (!p.can_serve_blocks || p.draining_for_rotation || p.best_height <= m_tip_height || p.samples == 0) continue;
+            if (IsFastTierPeer(p, best_peer_bps, max_fast_rtt)) {
+                ++known_fast_peers;
+            }
+        }
+    }
+
+    drain_bps = std::max(m_connect_bps, sum_bps);
+    drain_blocks_ps = std::max(m_connect_blocks_ps, sum_blocks_ps);
+}
+
+bool BlockDownloadScheduler::CanHedgeBytes(uint64_t est_bytes) const
+{
+    const uint64_t allowed = static_cast<uint64_t>(static_cast<double>(m_total_delivered_bytes) * m_config.hedge_max_dup_fraction) + m_config.hedge_burst_bytes;
+    return m_total_hedged_bytes + est_bytes <= allowed;
+}
+
+BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForPeer(
+    PeerId id,
+    int peer_best_height,
+    int max_count,
+    std::chrono::microseconds now,
+    const std::function<bool(int height)>& is_stored_on_disk,
+    const std::function<bool(int height)>& peer_cannot_serve)
+{
+    SelectionResult result;
+    if (max_count <= 0 || peer_best_height <= m_tip_height) return result;
+
+    auto peer_it = m_peers.find(id);
+    if (peer_it == m_peers.end()) return result;
+    PeerState& peer = peer_it->second;
+
+    if (!peer.can_serve_blocks || peer.draining_for_rotation || peer.silent_dropper || now < peer.paused_until) return result;
+    peer.best_height = std::max(peer.best_height, peer_best_height);
+
+    const int block_budget = ComputePeerBlockBudget(id);
+    const uint64_t byte_budget = ComputePeerByteBudget(id);
+    int avail_blocks = std::min(max_count, std::max(0, block_budget - peer.on_wire_blocks));
+    if (avail_blocks <= 0) return result;
+    if (peer.on_wire_blocks > 0 && peer.on_wire_bytes >= byte_budget) return result;
+    if (m_global_inflight_bytes >= m_config.max_global_inflight_bytes && m_global_inflight_bytes > 0) return result;
+
+    const uint64_t est_block = static_cast<uint64_t>(std::max(m_avg_block_bytes, MIN_EST_BLOCK_BYTES));
+    double drain_bps = 0.0;
+    double drain_blocks_ps = 0.0;
+    double best_peer_bps = 0.0;
+    int known_fast_peers = 0;
+    std::chrono::microseconds max_fast_rtt{0};
+    std::chrono::microseconds min_rtt{0};
+    ComputeDrainRates(drain_bps, drain_blocks_ps, best_peer_bps, known_fast_peers, max_fast_rtt, min_rtt);
+
+    const bool is_unknown = (peer.samples == 0);
+    const bool is_fast_tier = (!is_unknown && (known_fast_peers == 0 || IsFastTierPeer(peer, best_peer_bps, max_fast_rtt)));
+
+    const int window_end = std::min(peer_best_height, m_tip_height + m_config.window_blocks);
+    int effective_window_end = window_end;
+
+    uint64_t ahead_bytes = 0;
+    int selected_blocks = 0;
+    PeerId first_inflight_owner = -1;
+    int first_inflight_height = -1;
+    bool any_needed_in_window = false;
+    int fallback_tail_probe_height = -1;
+
+    auto can_add_more = [&]() {
+        if (selected_blocks >= avail_blocks) return false;
+        if (peer.on_wire_blocks > 0 && peer.on_wire_bytes >= byte_budget) return false;
+        if (m_global_inflight_bytes >= m_config.max_global_inflight_bytes && m_global_inflight_bytes > 0) return false;
+        return true;
+    };
+
+    for (int h = m_tip_height + 1; h <= window_end; ++h) {
+        if (m_config.max_ahead_bytes > 0 && ahead_bytes >= m_config.max_ahead_bytes) {
+            effective_window_end = h - 1;
+            break;
+        }
+
+        Slot& slot = EnsureSlot(h);
+        if (slot.state == SlotState::NEEDED && is_stored_on_disk && is_stored_on_disk(h)) {
+            slot.state = SlotState::STORED;
+            slot.est_bytes = static_cast<uint32_t>(std::min<uint64_t>(est_block, std::numeric_limits<uint32_t>::max()));
+        }
+
+        const uint64_t slot_bytes = slot.est_bytes > 0 ? uint64_t{slot.est_bytes} : est_block;
+        const int blocks_ahead = h - m_tip_height - 1;
+
+        if (slot.state == SlotState::STORED || slot.state == SlotState::RECEIVED) {
+            ahead_bytes += slot_bytes;
+            continue;
+        }
+
+        if (slot.state == SlotState::IN_FLIGHT) {
+            if (first_inflight_owner == -1 && slot.num_owners > 0) {
+                first_inflight_owner = slot.owners[0].peer_id;
+                first_inflight_height = h;
+            }
+
+            const auto head_owner_it = (first_inflight_owner != -1) ? m_peers.find(first_inflight_owner) : m_peers.end();
+            const bool head_stalling = (head_owner_it != m_peers.end() && head_owner_it->second.is_stalling);
+
+            if (m_config.enable_hedging && is_fast_tier && can_add_more() &&
+                !(head_stalling && h > first_inflight_height) &&
+                slot.num_owners == 1 && slot.owners[0].peer_id != id &&
+                h >= peer.min_available_height && !(peer_cannot_serve && peer_cannot_serve(h)) &&
+                CanHedgeBytes(slot_bytes)) {
+                const auto owner_it = m_peers.find(slot.owners[0].peer_id);
+                const bool owner_stalling = (owner_it != m_peers.end() && owner_it->second.is_stalling);
+                if (!owner_stalling) {
+                    const auto elapsed = (now >= slot.owners[0].requested_at)
+                        ? (now - slot.owners[0].requested_at)
+                        : std::chrono::microseconds{0};
+                    const auto our_eta = BatchBlockEta(peer, 1, slot_bytes);
+                    // Estimate t_need from the actual measured tip-connection rate (falling
+                    // back to aggregate peer drain only before the first tip advance) so
+                    // summed peak peer bandwidths do not shrink t_need and pull hedging deep
+                    // into the window.
+                    const double hedge_bps = (m_connect_bps > 0.0) ? m_connect_bps : drain_bps;
+                    const double hedge_blocks_ps = (m_connect_blocks_ps > 0.0) ? m_connect_blocks_ps : drain_blocks_ps;
+                    const double need_s = (hedge_bps > 0.0 && hedge_blocks_ps > 0.0)
+                        ? std::max(static_cast<double>(ahead_bytes) / hedge_bps, static_cast<double>(blocks_ahead) / hedge_blocks_ps)
+                        : 0.0;
+                    const auto t_need = std::chrono::microseconds{static_cast<int64_t>(need_s * 1'000'000.0)};
+
+                    // Just-in-time hedging rule: launch only when our own delivery time reaches
+                    // the connector's need horizon (t_need <= our_eta) and the current owner's
+                    // remaining ETA is still worse by hedge_eta_ratio. Waiting while t_need >
+                    // our_eta leaves positive slack for the owner to deliver for free without
+                    // delaying tip connection, and automatically keeps idle fast peers focused
+                    // on the immediate frontier while busy peers (large our_eta) ignore healthy
+                    // pipelines.
+                    if (t_need <= our_eta) {
+                        const auto owner_rtt = (owner_it != m_peers.end()) ? owner_it->second.rtt : DEFAULT_RTT;
+                        bool skipped_ahead = false;
+                        auto owner_quiet = elapsed;
+                        std::chrono::microseconds owner_rem{0};
+                        if (owner_it != m_peers.end()) {
+                            const PeerState& owner_state = owner_it->second;
+                            if (owner_state.last_delivery_at > slot.owners[0].requested_at) {
+                                owner_quiet = (now >= owner_state.last_delivery_at)
+                                    ? (now - owner_state.last_delivery_at)
+                                    : std::chrono::microseconds{0};
+                            }
+                            const uint64_t delivered_since = (owner_state.samples >= slot.owners[0].owner_samples_at_req)
+                                ? (owner_state.samples - slot.owners[0].owner_samples_at_req)
+                                : 0;
+                            skipped_ahead = delivered_since > static_cast<uint64_t>(slot.owners[0].queued_ahead_blocks);
+                            if (!skipped_ahead) {
+                                if (owner_state.samples > 0) {
+                                    const int remaining_ahead = slot.owners[0].queued_ahead_blocks - static_cast<int>(delivered_since);
+                                    const double bps = PeerBandwidthBps(owner_state);
+                                    const double wire_us = (static_cast<double>(slot_bytes) * 1'000'000.0) / bps;
+                                    const auto block_us = std::chrono::microseconds{
+                                        static_cast<int64_t>(std::max(wire_us, static_cast<double>(std::max<int64_t>(owner_state.ewma_delivery_time.count(), 1))))
+                                    };
+                                    // Give a healthy owner at least one RTT from request time before
+                                    // comparing its remaining FIFO queue against our_eta so small RTT
+                                    // differences between fast-tier peers do not cause instant duplicates.
+                                    if (elapsed >= owner_rtt) {
+                                        const auto expected_head = (delivered_since == 0 ? owner_rtt : std::chrono::microseconds{0}) + block_us;
+                                        const auto head_rem = (owner_quiet < expected_head)
+                                            ? (expected_head - owner_quiet)
+                                            : std::chrono::microseconds{0};
+                                        const auto fifo_rem = head_rem + std::chrono::microseconds{static_cast<int64_t>(remaining_ahead) * block_us.count()};
+                                        // Treat a peer as stalled once silent past both TCP loss recovery
+                                        // (4 * owner_rtt) and two of its own block intervals.
+                                        const auto stall_threshold = std::max(owner_rtt * 4, block_us * 2);
+                                        owner_rem = (owner_quiet >= stall_threshold) ? std::max(fifo_rem, owner_quiet) : fifo_rem;
+                                    }
+                                } else {
+                                    // Unknown owner (no delivery samples yet): wait past TCP recovery and
+                                    // the initial probe ETA before treating silence as a stall.
+                                    const auto stall_threshold = std::max(owner_rtt * 4, SingleBlockEta(owner_state, slot_bytes));
+                                    if (owner_quiet >= stall_threshold) {
+                                        owner_rem = owner_quiet;
+                                    }
+                                }
+                            }
+                        } else if (elapsed >= owner_rtt * 4) {
+                            owner_rem = elapsed;
+                        }
+
+                        const bool owner_too_slow = skipped_ahead ||
+                            static_cast<double>(owner_rem.count()) > m_config.hedge_eta_ratio * static_cast<double>(our_eta.count());
+                        if (owner_too_slow) {
+                            RecordBlockRequested(id, h, now, static_cast<uint32_t>(std::min<uint64_t>(slot_bytes, std::numeric_limits<uint32_t>::max())), /*hedged=*/true);
+                            result.hedged_heights.push_back(h);
+                            ++selected_blocks;
+                            if (!can_add_more()) break;
+                        }
+                    }
+                }
+            }
+
+            ahead_bytes += slot_bytes;
+            continue;
+        }
+
+        // SlotState::NEEDED
+        if (h < peer.min_available_height || (peer_cannot_serve && peer_cannot_serve(h))) {
+            ahead_bytes += slot_bytes;
+            continue;
+        }
+        any_needed_in_window = true;
+
+        const double need_s = (drain_bps > 0.0 && drain_blocks_ps > 0.0)
+            ? std::max(static_cast<double>(ahead_bytes) / drain_bps, static_cast<double>(blocks_ahead) / drain_blocks_ps)
+            : 0.0;
+        const auto t_need = std::chrono::microseconds{static_cast<int64_t>(need_s * 1'000'000.0)};
+
+        bool eligible = false;
+        if (is_fast_tier || known_fast_peers == 0) {
+            eligible = true;
+        } else {
+            const auto eta = BatchBlockEta(peer, 1, slot_bytes);
+            if (static_cast<double>(eta.count()) <= m_config.placement_safety * static_cast<double>(t_need.count())) {
+                eligible = true;
+            } else {
+                fallback_tail_probe_height = h;
+            }
+        }
+
+        if (eligible) {
+            RecordBlockRequested(id, h, now, static_cast<uint32_t>(std::min<uint64_t>(slot_bytes, std::numeric_limits<uint32_t>::max())), /*hedged=*/false);
+            result.heights.push_back(h);
+            ++selected_blocks;
+            if (!can_add_more()) break;
+        }
+
+        ahead_bytes += slot_bytes;
+    }
+
+    if (result.heights.empty() && result.hedged_heights.empty() && fallback_tail_probe_height != -1) {
+        if (is_unknown) {
+            RecordBlockRequested(id, fallback_tail_probe_height, now, static_cast<uint32_t>(std::min<uint64_t>(est_block, std::numeric_limits<uint32_t>::max())), /*hedged=*/false);
+            result.heights.push_back(fallback_tail_probe_height);
+        } else if (!is_fast_tier && peer.on_wire_blocks == 0) {
+            const auto last_activity = std::max(peer.last_delivery_at, peer.last_tail_probe_at);
+            if (now >= last_activity + m_config.tail_probe_interval) {
+                RecordBlockRequested(id, fallback_tail_probe_height, now, static_cast<uint32_t>(std::min<uint64_t>(est_block, std::numeric_limits<uint32_t>::max())), /*hedged=*/false);
+                peer.last_tail_probe_at = now;
+                result.heights.push_back(fallback_tail_probe_height);
+            }
+        }
+    }
+
+    // Staller detection: this peer has capacity for more blocks and could not be assigned any
+    // new block because the entire window is already stored or in flight, yet more blocks exist
+    // beyond the window and another peer owns the lowest unstored block. Report the staller
+    // even if this peer already holds a higher-height in-flight or hedged block.
+    if (!any_needed_in_window && result.heights.empty() &&
+        first_inflight_owner != -1 && first_inflight_owner != id &&
+        peer_best_height > effective_window_end) {
+        const int next_h = effective_window_end + 1;
+        const bool next_already_stored = (is_stored_on_disk && is_stored_on_disk(next_h));
+        const bool next_unservable = (next_h < peer.min_available_height) || (peer_cannot_serve && peer_cannot_serve(next_h));
+        if (!next_already_stored && !next_unservable) {
+            result.staller = first_inflight_owner;
+        }
+    }
+
+    return result;
+}
+
+std::optional<PeerId> BlockDownloadScheduler::SelectSlowTempPeerToRotate(std::span<const PeerId> temp_peers, std::chrono::microseconds now)
+{
+    double drain_bps = 0.0;
+    double drain_blocks_ps = 0.0;
+    double best_peer_bps = 0.0;
+    int known_fast_peers = 0;
+    std::chrono::microseconds max_fast_rtt{0};
+    std::chrono::microseconds min_rtt{0};
+    ComputeDrainRates(drain_bps, drain_blocks_ps, best_peer_bps, known_fast_peers, max_fast_rtt, min_rtt);
+
+    // Scale the rotation, draining, and goodput-window horizon up on very slow links
+    // (worse than Tor, where a single average block can take 30+ seconds) so healthy
+    // helpers have time to deliver multiple blocks before being judged silent or slow.
+    auto rotate_window = TEMP_PEER_ROTATE_MIN_AGE;
+    if (best_peer_bps > 0.0) {
+        const double est_block = std::max(m_avg_block_bytes, MIN_EST_BLOCK_BYTES);
+        const auto best_block_us = std::chrono::microseconds{
+            static_cast<int64_t>((est_block * 1'000'000.0) / best_peer_bps)
+        };
+        rotate_window = std::max(TEMP_PEER_ROTATE_MIN_AGE, (min_rtt + best_block_us) * 4);
+    }
+
+    // Finish rotating any helper already in the draining state before picking another.
+    // A draining helper receives no new block requests and is disconnected once its
+    // in-flight blocks finish or once rotate_window elapses (handling wedged peers).
+    for (PeerId id : temp_peers) {
+        auto it = m_peers.find(id);
+        if (it == m_peers.end()) continue;
+        const PeerState& peer = it->second;
+        if (!peer.is_temp_ibd_helper || !peer.draining_for_rotation) continue;
+        if (peer.on_wire_blocks == 0 || now >= peer.draining_since + rotate_window) {
+            return id;
+        }
+        return std::nullopt;
+    }
+
+    if (known_fast_peers == 0 || best_peer_bps <= 0.0) return std::nullopt;
+
+    // Account live on-wire time and compute the reference goodput across all active peers
+    // over the same rolling window so comparisons remain dimensionless across link speeds.
+    double best_goodput_bps = 0.0;
+    for (auto& [peer_id, p] : m_peers) {
+        AccountPeerWireTime(p, now);
+        if (!p.can_serve_blocks || p.draining_for_rotation || p.best_height <= m_tip_height || p.samples == 0) continue;
+        best_goodput_bps = std::max(best_goodput_bps, PeerGoodputBps(p, now));
+    }
+    if (best_goodput_bps <= 0.0) return std::nullopt;
+
+    PeerId worst_id = -1;
+    double worst_goodput = std::numeric_limits<double>::max();
+
+    for (PeerId id : temp_peers) {
+        auto it = m_peers.find(id);
+        if (it == m_peers.end()) continue;
+        const PeerState& peer = it->second;
+        if (!peer.is_temp_ibd_helper) continue;
+        if (now < peer.connected_at + rotate_window) continue;
+
+        // Silent helpers (samples == 0) report 0.0 goodput and are caught by the same
+        // relative threshold as slow helpers without needing a separate timeout branch.
+        const double goodput = PeerGoodputBps(peer, now);
+        if (goodput * 10.0 <= best_goodput_bps && goodput < worst_goodput) {
+            worst_goodput = goodput;
+            worst_id = id;
+        }
+    }
+
+    // Slide the two-bucket goodput window after evaluating all candidates on the same window.
+    for (auto& [peer_id, p] : m_peers) {
+        if (now >= p.cur_window_start + rotate_window &&
+            (p.cur_window_active > std::chrono::microseconds{0} || p.cur_window_bytes > 0)) {
+            p.prev_window_bytes = p.cur_window_bytes;
+            p.prev_window_active = p.cur_window_active;
+            p.cur_window_bytes = 0;
+            p.cur_window_active = std::chrono::microseconds{0};
+            p.cur_window_start = now;
+        }
+    }
+
+    if (worst_id == -1) return std::nullopt;
+
+    PeerState& chosen = m_peers.at(worst_id);
+    if (chosen.on_wire_blocks == 0) {
+        return worst_id;
+    }
+
+    // Drain busy helpers before disconnecting so in-flight blocks can complete cleanly
+    // instead of refusing rotation whenever on_wire_blocks > 0 on a check tick.
+    chosen.draining_for_rotation = true;
+    chosen.draining_since = now;
+    return std::nullopt;
+}
+
+std::optional<BlockDownloadScheduler::PeerStats> BlockDownloadScheduler::GetPeerStats(PeerId id) const
+{
+    const auto it = m_peers.find(id);
+    if (it == m_peers.end()) return std::nullopt;
+    const PeerState& p = it->second;
+    return PeerStats{
+        .rtt = p.rtt,
+        .ewma_delivery_time = p.ewma_delivery_time,
+        .ewma_block_bytes = p.ewma_block_bytes,
+        .samples = p.samples,
+        .bytes_delivered = p.bytes_delivered,
+        .on_wire_blocks = p.on_wire_blocks,
+        .on_wire_bytes = p.on_wire_bytes,
+        .bandwidth_bps = PeerBandwidthBps(p),
+        .silent_drops = p.silent_drops,
+        .silent_drop_ewma = p.silent_drop_ewma,
+        .draining_for_rotation = p.draining_for_rotation,
+    };
+}
+
+BlockDownloadScheduler::SlotState BlockDownloadScheduler::GetSlotState(int height) const
+{
+    const Slot* slot = FindSlot(height);
+    return slot ? slot->state : SlotState::EMPTY;
+}
+
+} // namespace node

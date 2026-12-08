@@ -222,6 +222,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   net_processing.cpp
   netgroup.cpp
   node/abort.cpp
+  node/block_download.cpp
   node/block_template_manager.cpp
   node/blockmanager_args.cpp
   node/blockcache.cpp
