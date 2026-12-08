@@ -428,6 +428,8 @@ struct Peer {
     //! peer until then. A receive task that stores the block wakes the handler (EndBlockTask()); one stored by
     //! another thread (submitblock) is asked for again at the handler's next wake, within its 100 ms wait.
     bool m_getdata_waits_for_store GUARDED_BY(m_getdata_requests_mutex){false};
+    //! True when getdata processing paused for async block-serving I/O capacity or ordering.
+    bool m_getdata_waits_for_block_io GUARDED_BY(m_getdata_requests_mutex){false};
 
     /** Time of the last getheaders message to this peer */
     NodeClock::time_point m_last_getheaders_timestamp GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
@@ -624,10 +626,10 @@ public:
 
     /** Implement NetEventsInterface */
     void InitializeNode(const CNode& node, ServiceFlags our_services) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_tx_download_mutex);
-    void FinalizeNode(const CNode& node) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_headers_presync_mutex, !m_tx_download_mutex);
+    void FinalizeNode(const CNode& node) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_headers_presync_mutex, !m_tx_download_mutex, !m_block_send_mutex);
     bool HasAllDesirableServiceFlags(ServiceFlags services) const override;
     bool ProcessMessages(CNode& node, std::atomic<bool>& interrupt) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex, !m_block_tasks_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex, !m_block_tasks_mutex, !m_block_send_mutex);
     bool SendMessages(CNode& node) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex, !m_block_tasks_mutex);
 
@@ -642,7 +644,7 @@ public:
     std::vector<PrivateBroadcast::TxBroadcastInfo> GetPrivateBroadcastInfo() const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     std::vector<CTransactionRef> AbortPrivateBroadcast(const uint256& id) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void SendPings() override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
-    void FinishBlockTasks() override EXCLUSIVE_LOCKS_REQUIRED(!m_block_tasks_mutex);
+    void FinishBlockTasks() override EXCLUSIVE_LOCKS_REQUIRED(!m_block_tasks_mutex, !m_block_send_mutex);
     void InitiateTxBroadcastToAll(const Wtxid& wtxid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_inv_to_send_mutex);
     node::TransactionError InitiateTxBroadcastPrivate(const CTransactionRef& tx) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void SetBestBlock(int height, std::chrono::seconds time) override
@@ -657,7 +659,7 @@ public:
 private:
     void ProcessMessage(Peer& peer, CNode& pfrom, const std::string& msg_type, DataStream& vRecv, NodeClock::time_point time_received,
                         const std::atomic<bool>& interruptMsgProc)
-        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex, !m_block_tasks_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex, !m_block_tasks_mutex, !m_block_send_mutex);
 
     /** Consider evicting an outbound peer based on the amount of time they've been behind our tip */
     void ConsiderEviction(CNode& pto, Peer& peer, std::chrono::seconds time_in_seconds) EXCLUSIVE_LOCKS_REQUIRED(cs_main, g_msgproc_mutex);
@@ -1112,8 +1114,56 @@ private:
     CTransactionRef FindTxForGetData(const Peer::TxRelay& tx_relay, const GenTxid& gtxid)
         EXCLUSIVE_LOCKS_REQUIRED(!m_most_recent_block_mutex, !tx_relay.m_tx_inventory_mutex);
 
+    enum class AsyncBlockDispatch {
+        NOT_APPLICABLE,
+        AT_CAPACITY,
+        WAIT_FOR_STORE,
+        DISPATCHED,
+        HANDLED,
+    };
+
+    struct AsyncBlockSendResult {
+        uint256 block_hash;
+        bool ok{false};
+        CSerializedNetMsg msg;
+        size_t accounted_bytes{0};
+        std::optional<uint256> continuation_tip_hash;
+    };
+
+    struct PeerBlockSendQueue {
+        uint64_t next_submit_seq{0};
+        uint64_t next_emit_seq{0};
+        size_t inflight{0};
+        size_t ready_bytes{0};
+        std::map<uint64_t, AsyncBlockSendResult> ready;
+    };
+
+    // Bound active RunBlockIO disk reads from BlockManager::BLOCK_IO_THREADS (one full pool
+    // width per syncing peer, 4x globally so workers stay fed without starving block writes),
+    // and bound buffered ready messages by bytes (GetSendBufferSize() per peer, ReceiveTasksByteLimit()
+    // globally) so prefetch scales naturally across 500 B..4 MB blocks and -maxsendbuffer.
+    static constexpr size_t MAX_BLOCK_SEND_IO_PER_PEER{static_cast<size_t>(node::BlockManager::BLOCK_IO_THREADS)};
+    static constexpr size_t MAX_BLOCK_SEND_IO_TOTAL{MAX_BLOCK_SEND_IO_PER_PEER * 4};
+    //! Minimum per-task memory charge so tiny early-chain blocks stay bounded within byte budgets.
+    static constexpr size_t BLOCK_TASK_MIN_BYTES{64 * 1024};
+
+    mutable Mutex m_block_send_mutex;
+    std::condition_variable m_block_send_cv;
+    size_t m_block_send_inflight GUARDED_BY(m_block_send_mutex){0};
+    size_t m_block_send_ready_bytes GUARDED_BY(m_block_send_mutex){0};
+    bool m_block_send_stopping GUARDED_BY(m_block_send_mutex){false};
+    std::unordered_map<NodeId, PeerBlockSendQueue> m_peer_block_sends GUARDED_BY(m_block_send_mutex);
+
+    size_t AsyncBlockSendPeerByteLimit() const;
+    size_t AsyncBlockSendGlobalByteLimit() const;
+    bool HasPendingBlockSends(NodeId nodeid) const EXCLUSIVE_LOCKS_REQUIRED(!m_block_send_mutex);
+    void DrainReadyBlockSends(CNode& pfrom, Peer& peer) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex, !m_block_send_mutex);
+    AsyncBlockDispatch TryDispatchAsyncWitnessBlock(CNode& pfrom, Peer& peer, const CInv& inv)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_most_recent_block_mutex, !m_block_send_mutex, NetEventsInterface::g_msgproc_mutex)
+        LOCKS_EXCLUDED(::cs_main);
+
     void ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic<bool>& interruptMsgProc)
-        EXCLUSIVE_LOCKS_REQUIRED(!m_most_recent_block_mutex, peer.m_getdata_requests_mutex, NetEventsInterface::g_msgproc_mutex)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_most_recent_block_mutex, !m_block_send_mutex, peer.m_getdata_requests_mutex, NetEventsInterface::g_msgproc_mutex)
         LOCKS_EXCLUDED(::cs_main);
 
     /** Process a new block. Perform any post-processing housekeeping */
@@ -1199,8 +1249,6 @@ private:
 
     mutable Mutex m_block_tasks_mutex;
     std::condition_variable m_block_tasks_cv;
-    //! Minimum per-task memory charge so tiny early-chain blocks stay bounded within byte budgets.
-    static constexpr size_t BLOCK_TASK_MIN_BYTES{64 * 1024};
     /** Blocks handed to the receive pool whose tasks have not finished, keyed by peer and block hash, with
      *  the accounted byte cost (at least BLOCK_TASK_MIN_BYTES) held by each task. A task leaves the map having
      *  stored its block (which hands it to the connector), refused it or dropped it (RunBlockTask()). */
@@ -2189,6 +2237,14 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     m_block_download_scheduler.RemovePeer(nodeid);
     m_node_states.erase(nodeid);
     if (m_parallel_headers_redownload) m_parallel_headers_redownload->ReleasePeer(nodeid);
+    {
+        LOCK(m_block_send_mutex);
+        if (const auto it{m_peer_block_sends.find(nodeid)}; it != m_peer_block_sends.end()) {
+            Assume(m_block_send_ready_bytes >= it->second.ready_bytes);
+            m_block_send_ready_bytes -= std::min(m_block_send_ready_bytes, it->second.ready_bytes);
+            m_peer_block_sends.erase(it);
+        }
+    }
 
     if (m_node_states.empty()) {
         // Do a consistency check after the last peer is removed.
@@ -3068,8 +3124,14 @@ bool PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
     } else if (inv.IsMsgWitnessBlk()) {
         // Fast-path: in this case it is possible to serve the block directly from disk,
         // as the network format matches the format on disk
-        if (const auto block_data{m_chainman.m_blockman.ReadRawBlock(block_pos)}) {
-            MakeAndPushMessage(pfrom, NetMsgType::BLOCK, std::span{*block_data});
+        CSerializedNetMsg msg;
+        msg.m_type = NetMsgType::BLOCK;
+        const auto read_res{m_chainman.m_blockman.ReadRawBlockInto(block_pos, std::nullopt, [&](size_t size) {
+            msg.data.resize(size);
+            return MakeWritableByteSpan(msg.data);
+        })};
+        if (read_res) {
+            PushMessage(pfrom, std::move(msg));
         } else {
             if (WITH_LOCK(m_chainman.GetMutex(), return m_chainman.m_blockman.IsBlockPruned(*pindex))) {
                 LogDebug(BCLog::NET, "Block was pruned before it could be read, %s", pfrom.DisconnectMsg());
@@ -3180,55 +3242,307 @@ CTransactionRef PeerManagerImpl::FindTxForGetData(const Peer::TxRelay& tx_relay,
     return {};
 }
 
+size_t PeerManagerImpl::AsyncBlockSendPeerByteLimit() const
+{
+    // Match each peer's async prefetch budget to its configured send buffer (-maxsendbuffer,
+    // floored at one full block) instead of a fixed block count across 500 B..4 MB blocks.
+    return std::max<size_t>(m_connman.GetSendBufferSize(), MAX_BLOCK_SERIALIZED_SIZE);
+}
+
+size_t PeerManagerImpl::AsyncBlockSendGlobalByteLimit() const
+{
+    // Scale total buffered async block sends with the same BlockCache-derived memory budget
+    // used by the receive pool, ensuring at least two peers' send buffers fit concurrently.
+    return std::max<size_t>(ReceiveTasksByteLimit(), AsyncBlockSendPeerByteLimit() * 2);
+}
+
+bool PeerManagerImpl::HasPendingBlockSends(NodeId nodeid) const
+{
+    LOCK(m_block_send_mutex);
+    const auto it{m_peer_block_sends.find(nodeid)};
+    return it != m_peer_block_sends.end() && (it->second.inflight > 0 || !it->second.ready.empty());
+}
+
+void PeerManagerImpl::DrainReadyBlockSends(CNode& pfrom, Peer& peer)
+{
+    AssertLockHeld(g_msgproc_mutex);
+    const NodeId nodeid{pfrom.GetId()};
+    while (!pfrom.fPauseSend && !pfrom.fDisconnect) {
+        std::optional<AsyncBlockSendResult> next;
+        {
+            LOCK(m_block_send_mutex);
+            const auto qit{m_peer_block_sends.find(nodeid)};
+            if (qit == m_peer_block_sends.end()) break;
+            auto& queue{qit->second};
+            const auto rit{queue.ready.find(queue.next_emit_seq)};
+            if (rit == queue.ready.end()) break;
+            next = std::move(rit->second);
+            Assume(queue.ready_bytes >= next->accounted_bytes);
+            queue.ready_bytes -= std::min(queue.ready_bytes, next->accounted_bytes);
+            Assume(m_block_send_ready_bytes >= next->accounted_bytes);
+            m_block_send_ready_bytes -= std::min(m_block_send_ready_bytes, next->accounted_bytes);
+            queue.ready.erase(rit);
+            ++queue.next_emit_seq;
+            if (queue.inflight == 0 && queue.ready.empty()) {
+                m_peer_block_sends.erase(qit);
+            }
+        }
+        if (next->ok) {
+            PushMessage(pfrom, std::move(next->msg));
+            if (next->continuation_tip_hash) {
+                std::vector<CInv> vInv;
+                vInv.emplace_back(MSG_BLOCK, *next->continuation_tip_hash);
+                MakeAndPushMessage(pfrom, NetMsgType::INV, vInv);
+            }
+        } else {
+            const bool pruned{WITH_LOCK(cs_main, {
+                const CBlockIndex* pindex{m_chainman.m_blockman.LookupBlockIndex(next->block_hash)};
+                return pindex && m_chainman.m_blockman.IsBlockPruned(*pindex);
+            })};
+            if (pruned) {
+                LogDebug(BCLog::NET, "Block was pruned before it could be read, %s", pfrom.DisconnectMsg());
+            } else {
+                LogError("Cannot load block from disk, %s", pfrom.DisconnectMsg());
+            }
+            pfrom.fDisconnect = true;
+            break;
+        }
+    }
+}
+
+PeerManagerImpl::AsyncBlockDispatch PeerManagerImpl::TryDispatchAsyncWitnessBlock(CNode& pfrom, Peer& peer, const CInv& inv)
+{
+    AssertLockNotHeld(cs_main);
+    AssertLockHeld(g_msgproc_mutex);
+
+    if (!inv.IsMsgWitnessBlk()) return AsyncBlockDispatch::NOT_APPLICABLE;
+
+    const NodeId nodeid{pfrom.GetId()};
+    const size_t peer_byte_limit{AsyncBlockSendPeerByteLimit()};
+    const size_t global_byte_limit{AsyncBlockSendGlobalByteLimit()};
+    {
+        LOCK(m_block_send_mutex);
+        if (m_block_send_stopping) return AsyncBlockDispatch::NOT_APPLICABLE;
+        const auto it{m_peer_block_sends.find(nodeid)};
+        const size_t peer_inflight{it == m_peer_block_sends.end() ? 0 : it->second.inflight};
+        const size_t peer_ready_bytes{it == m_peer_block_sends.end() ? 0 : it->second.ready_bytes};
+        if (m_block_send_inflight >= MAX_BLOCK_SEND_IO_TOTAL ||
+            peer_inflight >= MAX_BLOCK_SEND_IO_PER_PEER ||
+            peer_ready_bytes >= peer_byte_limit) {
+            return AsyncBlockDispatch::AT_CAPACITY;
+        }
+        // If other paused peers have filled the shared ready-byte budget, fall back to
+        // synchronous serving (once this peer's own pending async reads drain) rather than
+        // returning AT_CAPACITY and stalling healthy peers behind slow readers.
+        if (m_block_send_ready_bytes >= global_byte_limit) {
+            return AsyncBlockDispatch::NOT_APPLICABLE;
+        }
+    }
+
+    std::shared_ptr<const CBlock> a_recent_block;
+    {
+        LOCK(m_most_recent_block_mutex);
+        a_recent_block = m_most_recent_block;
+    }
+    const bool announced{a_recent_block && a_recent_block->GetHash() == inv.hash};
+    if (announced) {
+        return AsyncBlockDispatch::NOT_APPLICABLE;
+    }
+
+    bool need_activate_chain{false};
+    {
+        LOCK(cs_main);
+        const CBlockIndex* pindex{m_chainman.m_blockman.LookupBlockIndex(inv.hash)};
+        if (pindex) {
+            if (pindex->HaveNumChainTxs() && !pindex->IsValid(BLOCK_VALID_SCRIPTS) && pindex->IsValid(BLOCK_VALID_TREE)) {
+                need_activate_chain = true;
+            }
+        }
+    }
+    if (need_activate_chain && !m_chainman.IsInitialBlockDownload()) {
+        BlockValidationState state;
+        if (!m_chainman.ActiveChainstate().ActivateBestChain(state, a_recent_block)) {
+            LogDebug(BCLog::NET, "failed to activate chain (%s)\n", state.ToString());
+        }
+    }
+
+    FlatFilePos block_pos{};
+    uint256 tip_hash{};
+    {
+        LOCK(cs_main);
+        const CBlockIndex* pindex{m_chainman.m_blockman.LookupBlockIndex(inv.hash)};
+        if (!pindex) {
+            return AsyncBlockDispatch::HANDLED;
+        }
+        if (!BlockRequestAllowed(*pindex)) {
+            LogDebug(BCLog::NET, "%s: ignoring request from peer=%i for old block that isn't in the main chain\n", __func__, pfrom.GetId());
+            return AsyncBlockDispatch::HANDLED;
+        }
+        if (m_connman.OutboundTargetReached(true) &&
+            ((m_chainman.m_best_header != nullptr) && (m_chainman.m_best_header->GetBlockTime() - pindex->GetBlockTime() > HISTORICAL_BLOCK_AGE)) &&
+            !pfrom.HasPermission(NetPermissionFlags::Download)) {
+            LogDebug(BCLog::NET, "historical block serving limit reached, %s", pfrom.DisconnectMsg());
+            pfrom.fDisconnect = true;
+            return AsyncBlockDispatch::HANDLED;
+        }
+        const CBlockIndex* tip{m_chainman.ActiveChain().Tip()};
+        if (!pfrom.HasPermission(NetPermissionFlags::NoBan) &&
+            (((peer.m_our_services & NODE_NETWORK_LIMITED) == NODE_NETWORK_LIMITED) &&
+             ((peer.m_our_services & NODE_NETWORK) != NODE_NETWORK) &&
+             (tip->nHeight - pindex->nHeight > static_cast<int>(NODE_NETWORK_LIMITED_MIN_BLOCKS) + 2))) {
+            LogDebug(BCLog::NET, "Ignore block request below NODE_NETWORK_LIMITED threshold, %s", pfrom.DisconnectMsg());
+            pfrom.fDisconnect = true;
+            return AsyncBlockDispatch::HANDLED;
+        }
+        if (!(pindex->nStatus & BLOCK_HAVE_DATA)) {
+            return AsyncBlockDispatch::HANDLED;
+        }
+        block_pos = pindex->GetBlockPos();
+        tip_hash = tip->GetBlockHash();
+    }
+
+    uint64_t seq{0};
+    {
+        LOCK(m_block_send_mutex);
+        if (m_block_send_stopping) return AsyncBlockDispatch::NOT_APPLICABLE;
+        auto& queue{m_peer_block_sends[nodeid]};
+        if (m_block_send_inflight >= MAX_BLOCK_SEND_IO_TOTAL ||
+            queue.inflight >= MAX_BLOCK_SEND_IO_PER_PEER ||
+            queue.ready_bytes >= peer_byte_limit) {
+            if (queue.inflight == 0 && queue.ready.empty()) m_peer_block_sends.erase(nodeid);
+            return AsyncBlockDispatch::AT_CAPACITY;
+        }
+        if (m_block_send_ready_bytes >= global_byte_limit) {
+            if (queue.inflight == 0 && queue.ready.empty()) m_peer_block_sends.erase(nodeid);
+            return AsyncBlockDispatch::NOT_APPLICABLE;
+        }
+        seq = queue.next_submit_seq++;
+        ++queue.inflight;
+        ++m_block_send_inflight;
+    }
+
+    // Consume m_continuation_block only after the async slot is reserved so an
+    // AT_CAPACITY or NOT_APPLICABLE return never drops the continuation INV.
+    std::optional<uint256> continuation_tip_hash;
+    {
+        LOCK(peer.m_block_inv_mutex);
+        if (inv.hash == peer.m_continuation_block) {
+            continuation_tip_hash = tip_hash;
+            peer.m_continuation_block.SetNull();
+        }
+    }
+
+    m_chainman.m_blockman.RunBlockIO([this, nodeid, seq, block_pos, block_hash = inv.hash, continuation_tip_hash]() noexcept {
+        CSerializedNetMsg msg;
+        msg.m_type = NetMsgType::BLOCK;
+        bool ok{false};
+        try {
+            const auto read_res{m_chainman.m_blockman.ReadRawBlockInto(block_pos, std::nullopt, [&](size_t size) {
+                msg.data.resize(size);
+                return MakeWritableByteSpan(msg.data);
+            })};
+            ok = read_res.has_value();
+        } catch (...) {
+            ok = false;
+        }
+        {
+            LOCK(m_block_send_mutex);
+            if (auto it = m_peer_block_sends.find(nodeid); it != m_peer_block_sends.end()) {
+                const size_t accounted_bytes{std::max<size_t>(ok ? msg.data.size() : 0, BLOCK_TASK_MIN_BYTES)};
+                it->second.ready_bytes += accounted_bytes;
+                m_block_send_ready_bytes += accounted_bytes;
+                it->second.ready.emplace(seq, AsyncBlockSendResult{
+                    .block_hash = block_hash,
+                    .ok = ok,
+                    .msg = ok ? std::move(msg) : CSerializedNetMsg{},
+                    .accounted_bytes = accounted_bytes,
+                    .continuation_tip_hash = continuation_tip_hash,
+                });
+                if (it->second.inflight > 0) --it->second.inflight;
+            }
+            if (--m_block_send_inflight == 0) m_block_send_cv.notify_all();
+        }
+        m_connman.WakeMessageHandler();
+    });
+
+    return AsyncBlockDispatch::DISPATCHED;
+}
+
 void PeerManagerImpl::ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic<bool>& interruptMsgProc)
 {
     AssertLockNotHeld(cs_main);
+
+    DrainReadyBlockSends(pfrom, peer);
+    if (pfrom.fDisconnect) return;
 
     auto tx_relay = peer.GetTxRelay();
 
     std::deque<CInv>::iterator it = peer.m_getdata_requests.begin();
     std::vector<CInv> vNotFound;
     peer.m_getdata_waits_for_store = false;
+    peer.m_getdata_waits_for_block_io = false;
 
     // Process as many TX items from the front of the getdata queue as
     // possible, since they're common and it's efficient to batch process
-    // them.
-    while (it != peer.m_getdata_requests.end() && it->IsGenTxMsg()) {
-        if (interruptMsgProc) return;
-        // The send buffer provides backpressure. If there's no space in
-        // the buffer, pause processing until the next call.
-        if (pfrom.fPauseSend) break;
+    // them. Preserve ordering if async block reads are already in flight.
+    if (!HasPendingBlockSends(pfrom.GetId())) {
+        while (it != peer.m_getdata_requests.end() && it->IsGenTxMsg()) {
+            if (interruptMsgProc) return;
+            // The send buffer provides backpressure. If there's no space in
+            // the buffer, pause processing until the next call.
+            if (pfrom.fPauseSend) break;
 
-        const CInv &inv = *it++;
+            const CInv &inv = *it++;
 
-        if (tx_relay == nullptr) {
-            // Ignore GETDATA requests for transactions from block-relay-only
-            // peers and peers that asked us not to announce transactions.
-            continue;
-        }
+            if (tx_relay == nullptr) {
+                // Ignore GETDATA requests for transactions from block-relay-only
+                // peers and peers that asked us not to announce transactions.
+                continue;
+            }
 
-        if (auto tx{FindTxForGetData(*tx_relay, ToGenTxid(inv))}) {
-            // WTX and WITNESS_TX imply we serialize with witness
-            const auto maybe_with_witness = (inv.IsMsgTx() ? TX_NO_WITNESS : TX_WITH_WITNESS);
-            MakeAndPushMessage(pfrom, NetMsgType::TX, maybe_with_witness(*tx));
-            m_mempool.RemoveUnbroadcastTx(tx->GetHash());
-        } else {
-            vNotFound.push_back(inv);
+            if (auto tx{FindTxForGetData(*tx_relay, ToGenTxid(inv))}) {
+                // WTX and WITNESS_TX imply we serialize with witness
+                const auto maybe_with_witness = (inv.IsMsgTx() ? TX_NO_WITNESS : TX_WITH_WITNESS);
+                MakeAndPushMessage(pfrom, NetMsgType::TX, maybe_with_witness(*tx));
+                m_mempool.RemoveUnbroadcastTx(tx->GetHash());
+            } else {
+                vNotFound.push_back(inv);
+            }
         }
     }
 
-    // Only process one BLOCK item per call, since they're uncommon and can be
-    // expensive to process.
-    if (it != peer.m_getdata_requests.end() && !pfrom.fPauseSend) {
-        const CInv &inv = *it;
+    // Dispatch disk-backed MSG_WITNESS_BLOCK reads asynchronously onto BlockManager::RunBlockIO
+    // within per-peer and global I/O and byte budgets, or process one non-async BLOCK item.
+    bool dispatched_async{false};
+    while (it != peer.m_getdata_requests.end() && !pfrom.fPauseSend && !pfrom.fDisconnect) {
+        if (interruptMsgProc) break;
+        const CInv& inv = *it;
+        if (inv.IsMsgWitnessBlk()) {
+            const auto res{TryDispatchAsyncWitnessBlock(pfrom, peer, inv)};
+            if (res == AsyncBlockDispatch::DISPATCHED) {
+                dispatched_async = true;
+                ++it;
+                continue;
+            }
+            if (res == AsyncBlockDispatch::HANDLED) {
+                ++it;
+                continue;
+            }
+            if (res == AsyncBlockDispatch::AT_CAPACITY) {
+                peer.m_getdata_waits_for_block_io = true;
+                break;
+            }
+            // NOT_APPLICABLE (e.g. recently announced in RAM): fall through to synchronous path
+            // once earlier async block reads have finished.
+        }
+        if (dispatched_async || HasPendingBlockSends(pfrom.GetId())) {
+            peer.m_getdata_waits_for_block_io = true;
+            break;
+        }
         // A block being stored stays at the front, asked for again on the next call (ProcessGetBlockData()).
         peer.m_getdata_waits_for_store = inv.IsGenBlkMsg() && !ProcessGetBlockData(pfrom, peer, inv);
         if (!peer.m_getdata_waits_for_store) ++it;
-        // else: If the first item on the queue is an unknown type, we erase it
-        // and continue processing the queue on the next call.
-        // NOTE: previously we wouldn't do so and the peer sending us a malformed GETDATA could
-        // result in never making progress and this thread using 100% allocated CPU. See
-        // https://bitcoincore.org/en/2024/07/03/disclose-getdata-cpu.
+        break;
     }
 
     peer.m_getdata_requests.erase(peer.m_getdata_requests.begin(), it);
@@ -4504,6 +4818,13 @@ void PeerManagerImpl::StopReceivePoolAfterDownload()
 
 void PeerManagerImpl::FinishBlockTasks()
 {
+    {
+        WAIT_LOCK(m_block_send_mutex, send_lock);
+        m_block_send_stopping = true;
+        m_block_send_cv.wait(send_lock, [&]() EXCLUSIVE_LOCKS_REQUIRED(m_block_send_mutex) { return m_block_send_inflight == 0; });
+        m_peer_block_sends.clear();
+        m_block_send_ready_bytes = 0;
+    }
     WAIT_LOCK(m_block_tasks_mutex, lock);
     // Idempotent: called at shutdown and again by the destructor.
     if (!m_block_tasks_life.DrainIfRunning()) return;
@@ -6263,6 +6584,9 @@ bool PeerManagerImpl::ProcessMessages(CNode& node, std::atomic<bool>& interruptM
     // the next pass, without a sleep before it.
     if (WITH_LOCK(peer.m_misbehavior_mutex, return peer.m_should_discourage)) return true;
 
+    DrainReadyBlockSends(node, peer);
+    if (node.fDisconnect) return false;
+
     {
         LOCK(peer.m_getdata_requests_mutex);
         if (!peer.m_getdata_requests.empty()) {
@@ -6279,10 +6603,16 @@ bool PeerManagerImpl::ProcessMessages(CNode& node, std::atomic<bool>& interruptM
 
     // this maintains the order of responses
     // and prevents m_getdata_requests to grow unbounded
-    // A request waiting for its block to be stored is no more work: the handler would only ask again at once.
+    // A request waiting for its block to be stored or read asynchronously is no more work:
+    // the handler will be woken when I/O completes.
     {
         LOCK(peer.m_getdata_requests_mutex);
-        if (!peer.m_getdata_requests.empty()) return !peer.m_getdata_waits_for_store;
+        if (!peer.m_getdata_requests.empty()) {
+            return !peer.m_getdata_waits_for_store && !peer.m_getdata_waits_for_block_io;
+        }
+    }
+    if (HasPendingBlockSends(node.GetId())) {
+        return false;
     }
 
     // Don't bother if send buffer is too full to respond anyway
