@@ -6771,8 +6771,29 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         }
 
         if (!state.fSyncStarted && CanServeBlocks(peer) && !m_chainman.m_blockman.LoadingBlocks()) {
-            // Only actively request headers from a single peer, unless we're close to today.
-            if ((nSyncStarted == 0 && sync_blocks_and_headers_from_peer) || m_chainman.m_best_header->Time() > NodeClock::now() - 24h) {
+            // Only actively request headers from a single peer, unless we're close to today,
+            // or a much lower-RTT preferred peer can join a high-latency initial headers sync.
+            bool allow_low_rtt_join{false};
+            if (!m_parallel_headers_redownload && nSyncStarted == 1 && sync_blocks_and_headers_from_peer) {
+                const auto candidate_ping{node.m_min_ping_time.load()};
+                if (candidate_ping != NodeClock::duration::max() && candidate_ping > 0us) {
+                    NodeClock::duration active_min_ping{NodeClock::duration::max()};
+                    m_connman.ForEachNode([&](const CNode* other) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+                        AssertLockHeld(::cs_main);
+                        if (other->GetId() == node.GetId()) return;
+                        const CNodeState* other_state{State(other->GetId())};
+                        if (other_state && other_state->fSyncStarted) {
+                            active_min_ping = std::min(active_min_ping, other->m_min_ping_time.load());
+                        }
+                    });
+                    if (active_min_ping != NodeClock::duration::max() &&
+                        active_min_ping >= 100ms &&
+                        candidate_ping < active_min_ping / 2) {
+                        allow_low_rtt_join = true;
+                    }
+                }
+            }
+            if ((nSyncStarted == 0 && sync_blocks_and_headers_from_peer) || allow_low_rtt_join || m_chainman.m_best_header->Time() > NodeClock::now() - 24h) {
                 const CBlockIndex* pindexStart = m_chainman.m_best_header;
                 /* If possible, start at the block preceding the currently
                    best known header.  This ensures that we always get a
