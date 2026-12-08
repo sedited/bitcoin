@@ -4391,6 +4391,12 @@ std::optional<std::pair<CNetMessage, bool>> CNode::PollMessage()
     return std::make_pair(std::move(msgs.front()), !m_msg_process_queue.empty());
 }
 
+bool CNode::NextMessageIs(std::string_view msg_type) const
+{
+    LOCK(m_msg_process_queue_mutex);
+    return !m_msg_process_queue.empty() && m_msg_process_queue.front().m_type == msg_type;
+}
+
 bool CConnman::NodeFullyConnected(const CNode* pnode)
 {
     return pnode && pnode->fSuccessfullyConnected && !pnode->fDisconnect;

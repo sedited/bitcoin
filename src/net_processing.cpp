@@ -1166,15 +1166,19 @@ private:
      * The receive pool is not the connect pool, whose workers the connector thread waits for under cs_main
      * (Chainstate::DrainWindow()): a receive task takes cs_main, and on that pool it would hold up the work
      * waited for. The pool has RECEIVE_THREADS threads, or none where the connect pool has fewer than two
-     * workers, which keeps every block on the message handler as on master. At most one task for each of
-     * its threads is outstanding; beyond that this waits for one to finish, which bounds the memory held by
-     * messages and their blocks and stops the net thread reading further.
-     *
-     * The bound is a count, there is no account of bytes: each task holds its message, of at most
-     * MAX_PROTOCOL_MESSAGE_LENGTH, and the block parsed from it, RECEIVE_THREADS of them at most.
+     * workers, which keeps every block on the message handler as on master. Outstanding tasks are bounded by
+     * a unified byte budget sized from BlockCache::Budget() (charging at least BLOCK_TASK_MIN_BYTES per task
+     * so small early-chain blocks stay bounded without an arbitrary low task-count ceiling). When at capacity,
+     * ProcessMessages() leaves a peer's queued `block` message untouched rather than blocking the message
+     * handler, so pings, headers, and getdata requests for all peers continue uninterrupted while TCP receive
+     * backpressure slows saturated senders.
      */
     bool HandOffBlock(Peer& peer, const CNode& pfrom, DataStream& recv, bool in_ibd, NodeClock::time_point time_received)
         EXCLUSIVE_LOCKS_REQUIRED(!m_block_tasks_mutex, g_msgproc_mutex);
+    /** Return whether the receive pool has reached its outstanding byte budget. */
+    bool ReceivePoolAtCapacity() const EXCLUSIVE_LOCKS_REQUIRED(!m_block_tasks_mutex);
+    /** Byte budget for blocks currently queued or running in the receive pool. */
+    size_t ReceiveTasksByteLimit() const;
     /** The body of a task of HandOffBlock(). An exception other than the one malformed bytes raise would be
      *  lost in the pool's unread future, so this terminates on it. */
     void RunBlockTask(NodeId id, const uint256& hash, const DataStream& recv) noexcept
@@ -1195,10 +1199,14 @@ private:
 
     mutable Mutex m_block_tasks_mutex;
     std::condition_variable m_block_tasks_cv;
-    /** Blocks handed to the receive pool whose tasks have not finished, by peer and block hash: those in
-     *  WithReceiveTask (node/handoff_machine.h). A task leaves the set having stored its block (which hands it to
-     *  the connector), refused it or dropped it (RunBlockTask()). */
-    std::set<std::pair<NodeId, uint256>> m_block_tasks GUARDED_BY(m_block_tasks_mutex);
+    //! Minimum per-task memory charge so tiny early-chain blocks stay bounded within byte budgets.
+    static constexpr size_t BLOCK_TASK_MIN_BYTES{64 * 1024};
+    /** Blocks handed to the receive pool whose tasks have not finished, keyed by peer and block hash, with
+     *  the accounted byte cost (at least BLOCK_TASK_MIN_BYTES) held by each task. A task leaves the map having
+     *  stored its block (which hands it to the connector), refused it or dropped it (RunBlockTask()). */
+    std::map<std::pair<NodeId, uint256>, size_t> m_block_tasks GUARDED_BY(m_block_tasks_mutex);
+    /** Total accounted bytes of blocks currently in m_block_tasks. */
+    size_t m_block_tasks_bytes GUARDED_BY(m_block_tasks_mutex){0};
     //! Whether blocks are handed to tasks (util/lifecycle.h): Running from construction, Draining while
     //! FinishBlockTasks() waits for the set to empty, Stopped for good after.
     util::Lifecycle m_block_tasks_life GUARDED_BY(m_block_tasks_mutex){util::LifeState::Running};
@@ -2493,8 +2501,13 @@ void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlock
 {
     SetBestBlock(pindexNew->nHeight, std::chrono::seconds{pindexNew->GetBlockTime()});
 
-    // Don't relay inventory during initial block download.
-    if (fInitialDownload) return;
+    // Don't relay inventory during initial block download, but wake the message
+    // handler so it can refill the download window and flush pending pings
+    // without waiting for its sleep interval.
+    if (fInitialDownload) {
+        m_connman.WakeMessageHandler();
+        return;
+    }
 
     // Find the hashes of all blocks that weren't previously in the best chain.
     std::vector<uint256> vHashes;
@@ -4181,20 +4194,22 @@ bool PeerManagerImpl::HandOffBlock(Peer& peer, const CNode& pfrom, DataStream& r
         // The peer delivered: it is not stalling.
         state.m_stalling_since = 0us;
     }
+    // Charge at least BLOCK_TASK_MIN_BYTES per queued task so a flood of tiny early-chain
+    // blocks remains bounded by ReceiveTasksByteLimit() without needing a separate low task count cap.
+    const size_t task_bytes{std::max<size_t>(recv.size(), BLOCK_TASK_MIN_BYTES)};
     {
-        WAIT_LOCK(m_block_tasks_mutex, lock);
+        LOCK(m_block_tasks_mutex);
         if (m_block_tasks.contains({peer.m_id, hash})) {
             // The first copy's task settles the request. Processed beside it, this one would find the block
             // being stored and remove the request before it is.
             LogDebug(BCLog::NET, "block %s of peer=%d is with the receive pool already, dropping the copy", hash.ToString(), peer.m_id);
             return true;
         }
-        AssertMayWait("a receive task to end");
-        m_block_tasks_cv.wait(lock, [&]() EXCLUSIVE_LOCKS_REQUIRED(m_block_tasks_mutex) { return static_cast<int>(m_block_tasks.size()) < limit; });
         // The message handler, the one caller, stops before the tasks are finished (Shutdown()): a task
         // started behind FinishBlockTasks() would run in an object nobody waits for any more.
         Assert(m_block_tasks_life.Running());
-        m_block_tasks.emplace(peer.m_id, hash);
+        m_block_tasks.emplace(std::make_pair(peer.m_id, hash), task_bytes);
+        m_block_tasks_bytes += task_bytes;
     }
     LogDebug(BCLog::NET, "block %s of peer=%d goes to the receive pool", hash.ToString(), peer.m_id);
     auto bytes{std::make_shared<DataStream>(std::exchange(recv, DataStream{}))};
@@ -4243,7 +4258,11 @@ void PeerManagerImpl::RunBlockTask(NodeId id, const uint256& hash, const DataStr
 void PeerManagerImpl::EndBlockTask(NodeId id, const uint256& hash)
 {
     LOCK(m_block_tasks_mutex);
-    m_block_tasks.erase({id, hash});
+    if (const auto it{m_block_tasks.find({id, hash})}; it != m_block_tasks.end()) {
+        Assume(m_block_tasks_bytes >= it->second);
+        m_block_tasks_bytes -= it->second;
+        m_block_tasks.erase(it);
+    }
     // Under the lock: the destructor goes on once the last task is gone.
     m_block_tasks_cv.notify_all();
     // The block's request is gone. If the block was dropped it is to be asked for again, and the peer may be
@@ -4254,11 +4273,24 @@ void PeerManagerImpl::EndBlockTask(NodeId id, const uint256& hash)
     m_connman.WakeMessageHandler();
 }
 
+size_t PeerManagerImpl::ReceiveTasksByteLimit() const
+{
+    return std::clamp<size_t>(m_chainman.m_block_cache.Budget() / 2, 16_MiB, 128_MiB);
+}
+
+bool PeerManagerImpl::ReceivePoolAtCapacity() const
+{
+    if (m_opts.blocks_on_message_handler || m_receive_pool->WorkersCount() == 0) return false;
+    LOCK(m_block_tasks_mutex);
+    if (m_block_tasks.empty()) return false;
+    return m_block_tasks_bytes >= ReceiveTasksByteLimit();
+}
+
 bool PeerManagerImpl::BlockTasksOutstanding(NodeId id) const
 {
     LOCK(m_block_tasks_mutex);
     const auto it{m_block_tasks.lower_bound({id, uint256::ZERO})};
-    return it != m_block_tasks.end() && it->first == id;
+    return it != m_block_tasks.end() && it->first.first == id;
 }
 
 void PeerManagerImpl::WaitForPendingBlocks(bool in_ibd)
@@ -6084,6 +6116,13 @@ bool PeerManagerImpl::ProcessMessages(CNode& node, std::atomic<bool>& interruptM
         if (!m_chainman.HandOffsDone(*pending.wait_for_done)) return false;
         MakeAndPushMessage(node, NetMsgType::PONG, pending.nonce);
         peer.m_pending_pong.reset();
+    }
+
+    if (m_chainman.IsInitialBlockDownload() && node.NextMessageIs(NetMsgType::BLOCK) && ReceivePoolAtCapacity()) {
+        // Defer this peer's block without stalling the message handler so other peers'
+        // pings, headers, and getdata requests continue uninterrupted. EndBlockTask()
+        // wakes the handler as soon as a receive task finishes.
+        return false;
     }
 
     auto poll_result{node.PollMessage()};
