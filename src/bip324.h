@@ -26,6 +26,7 @@ public:
     static constexpr unsigned REKEY_INTERVAL{224};
     static constexpr unsigned LENGTH_LEN{3};
     static constexpr unsigned HEADER_LEN{1};
+    static constexpr unsigned MAX_PREFIX_LEN{13};
     static constexpr unsigned EXPANSION = LENGTH_LEN + HEADER_LEN + FSChaCha20Poly1305::EXPANSION;
     static constexpr std::byte IGNORE_BIT{0x80};
 
@@ -72,6 +73,14 @@ public:
      */
     void Encrypt(std::span<const std::byte> contents, std::span<const std::byte> aad, bool ignore, std::span<std::byte> output) noexcept;
 
+    /** Encrypt a packet split into a short message-type prefix (at most MAX_PREFIX_LEN bytes)
+     *  and payload without concatenating them into a temporary buffer. Only after Initialize().
+     *
+     * It must hold that prefix.size() <= MAX_PREFIX_LEN and
+     * output.size() == prefix.size() + payload.size() + EXPANSION.
+     */
+    void Encrypt(std::span<const std::byte> prefix, std::span<const std::byte> payload, std::span<const std::byte> aad, bool ignore, std::span<std::byte> output) noexcept;
+
     /** Decrypt the length of a packet. Only after Initialize().
      *
      * It must hold that input.size() == LENGTH_LEN.
@@ -82,6 +91,7 @@ public:
      *
      * It must hold that input.size() + LENGTH_LEN == contents.size() + EXPANSION.
      * Contents.size() must equal the length returned by DecryptLength.
+     * In-place decryption is supported when contents.data() == input.data() + HEADER_LEN.
      */
     bool Decrypt(std::span<const std::byte> input, std::span<const std::byte> aad, bool& ignore, std::span<std::byte> contents) noexcept;
 

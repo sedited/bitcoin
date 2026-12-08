@@ -1113,7 +1113,8 @@ void V2Transport::ProcessReceivedMaybeV1Bytes() noexcept
     std::array<uint8_t, V1_PREFIX_LEN> v1_prefix = {0, 0, 0, 0, 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 0, 0, 0, 0};
     std::copy(std::begin(Params().MessageStart()), std::end(Params().MessageStart()), v1_prefix.begin());
     Assume(m_recv_buffer.size() <= v1_prefix.size());
-    if (!std::equal(m_recv_buffer.begin(), m_recv_buffer.end(), v1_prefix.begin())) {
+    const auto recv_u8{MakeUCharSpan(m_recv_buffer)};
+    if (!std::equal(recv_u8.begin(), recv_u8.end(), v1_prefix.begin())) {
         // Mismatch with v1 prefix, so we can assume a v2 connection.
         SetReceiveState(RecvState::KEY); // Convert to KEY state, leaving received bytes around.
         // Transition the sender to AWAITING_KEY state and start sending.
@@ -1123,7 +1124,7 @@ void V2Transport::ProcessReceivedMaybeV1Bytes() noexcept
     } else if (m_recv_buffer.size() == v1_prefix.size()) {
         // Full match with the v1 prefix, so fall back to v1 behavior.
         LOCK(m_send_mutex);
-        std::span<const uint8_t> feedback{m_recv_buffer};
+        std::span<const uint8_t> feedback{recv_u8};
         // Feed already received bytes to v1 transport. It should always accept these, because it's
         // less than the size of a v1 header, and these are the first bytes fed to m_v1_fallback.
         bool ret = m_v1_fallback.ReceivedBytes(feedback);
@@ -1155,9 +1156,10 @@ bool V2Transport::ProcessReceivedKeyBytes() noexcept
     static constexpr std::array<uint8_t, 12> MATCH = {'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 0, 0, 0, 0};
     static constexpr size_t OFFSET = std::tuple_size_v<MessageStartChars>;
     if (!m_initiating && m_recv_buffer.size() >= OFFSET + MATCH.size()) {
-        if (std::equal(MATCH.begin(), MATCH.end(), m_recv_buffer.begin() + OFFSET)) {
+        const auto recv_u8{MakeUCharSpan(m_recv_buffer)};
+        if (std::equal(MATCH.begin(), MATCH.end(), recv_u8.begin() + OFFSET)) {
             LogDebug(BCLog::NET, "V2 transport error: V1 peer with wrong MessageStart %s\n",
-                     HexStr(std::span(m_recv_buffer).first(OFFSET)));
+                     HexStr(recv_u8.first(OFFSET)));
             return false;
         }
     }
@@ -1167,7 +1169,7 @@ bool V2Transport::ProcessReceivedKeyBytes() noexcept
         // our key to initialize the encryption ciphers.
 
         // Initialize the ciphers.
-        EllSwiftPubKey ellswift(MakeByteSpan(m_recv_buffer));
+        EllSwiftPubKey ellswift(m_recv_buffer);
         LOCK(m_send_mutex);
         m_cipher.Initialize(ellswift, m_initiating);
 
@@ -1205,7 +1207,7 @@ bool V2Transport::ProcessReceivedGarbageBytes() noexcept
     Assume(m_recv_state == RecvState::GARB_GARBTERM);
     Assume(m_recv_buffer.size() <= MAX_GARBAGE_LEN + BIP324Cipher::GARBAGE_TERMINATOR_LEN);
     if (m_recv_buffer.size() >= BIP324Cipher::GARBAGE_TERMINATOR_LEN) {
-        if (std::ranges::equal(MakeByteSpan(m_recv_buffer).last(BIP324Cipher::GARBAGE_TERMINATOR_LEN), m_cipher.GetReceiveGarbageTerminator())) {
+        if (std::ranges::equal(std::span{m_recv_buffer}.last(BIP324Cipher::GARBAGE_TERMINATOR_LEN), m_cipher.GetReceiveGarbageTerminator())) {
             // Garbage terminator received. Store garbage to authenticate it as AAD later.
             m_recv_aad = std::move(m_recv_buffer);
             m_recv_aad.resize(m_recv_aad.size() - BIP324Cipher::GARBAGE_TERMINATOR_LEN);
@@ -1241,22 +1243,22 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
 
     if (m_recv_buffer.size() == BIP324Cipher::LENGTH_LEN) {
         // Length descriptor received.
-        m_recv_len = m_cipher.DecryptLength(MakeByteSpan(m_recv_buffer));
+        m_recv_len = m_cipher.DecryptLength(m_recv_buffer);
         if (m_recv_len > MAX_CONTENTS_LEN) {
             LogDebug(BCLog::NET, "V2 transport error: packet too large (%u bytes), peer=%d\n", m_recv_len, m_nodeid);
             return false;
         }
     } else if (m_recv_buffer.size() > BIP324Cipher::LENGTH_LEN && m_recv_buffer.size() == m_recv_len + BIP324Cipher::EXPANSION) {
-        // Ciphertext received, decrypt it into m_recv_decode_buffer.
+        // Ciphertext received; decrypt it in-place inside m_recv_buffer (skipping LENGTH_LEN + HEADER_LEN).
         // Note that it is impossible to reach this branch without hitting the branch above first,
         // as GetMaxBytesToProcess only allows up to LENGTH_LEN into the buffer before that point.
-        m_recv_decode_buffer.resize(m_recv_len);
+        constexpr size_t PREFIX_OFFSET{BIP324Cipher::LENGTH_LEN + BIP324Cipher::HEADER_LEN};
         bool ignore{false};
         bool ret = m_cipher.Decrypt(
-            /*input=*/MakeByteSpan(m_recv_buffer).subspan(BIP324Cipher::LENGTH_LEN),
-            /*aad=*/MakeByteSpan(m_recv_aad),
+            /*input=*/std::span{m_recv_buffer}.subspan(BIP324Cipher::LENGTH_LEN),
+            /*aad=*/m_recv_aad,
             /*ignore=*/ignore,
-            /*contents=*/MakeWritableByteSpan(m_recv_decode_buffer));
+            /*contents=*/std::span{m_recv_buffer}.subspan(PREFIX_OFFSET, m_recv_len));
         if (!ret) {
             LogDebug(BCLog::NET, "V2 transport error: packet decryption failure (%u bytes), peer=%d\n", m_recv_len, m_nodeid);
             return false;
@@ -1266,8 +1268,8 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
         // Feed the last 4 bytes of the Poly1305 authentication tag (and its timing) into our RNG.
         RandAddEvent(ReadLE32(m_recv_buffer.data() + m_recv_buffer.size() - 4));
 
-        // At this point we have a valid packet decrypted into m_recv_decode_buffer. If it's not a
-        // decoy, which we simply ignore, use the current state to decide what to do with it.
+        // At this point we have a valid packet decrypted in-place inside m_recv_buffer. If it's not
+        // a decoy, which we simply ignore, use the current state to decide what to do with it.
         if (!ignore) {
             switch (m_recv_state) {
             case RecvState::VERSION:
@@ -1276,7 +1278,9 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
                 SetReceiveState(RecvState::APP);
                 break;
             case RecvState::APP:
-                // Application message decrypted correctly. It can be extracted using GetReceivedMessage().
+                // Drop the trailing Poly1305 tag without reallocating; GetReceivedMessage() will
+                // move m_recv_buffer directly into CNetMessage::m_recv.
+                m_recv_buffer.resize(PREFIX_OFFSET + m_recv_len);
                 SetReceiveState(RecvState::APP_READY);
                 break;
             default:
@@ -1284,10 +1288,8 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
                 Assume(false);
             }
         }
-        // Wipe the receive buffer where the next packet will be received into.
-        ClearShrink(m_recv_buffer);
-        // In all but APP_READY state, we can wipe the decoded contents.
-        if (m_recv_state != RecvState::APP_READY) ClearShrink(m_recv_decode_buffer);
+        // In all but APP_READY state, wipe the receive buffer where the next packet will arrive.
+        if (m_recv_state != RecvState::APP_READY) ClearShrink(m_recv_buffer);
     } else {
         // We either have less than 3 bytes, so we don't know the packet's length yet, or more
         // than 3 bytes but less than the packet's full ciphertext. Wait until those arrive.
@@ -1383,8 +1385,7 @@ bool V2Transport::ReceivedBytes(std::span<const uint8_t>& msg_bytes) noexcept
                 break;
             }
             case RecvState::APP_READY:
-                // The buffer is empty in this state.
-                Assume(m_recv_buffer.empty());
+                // max_read is 0 in this state so no reservation is needed.
                 break;
             case RecvState::V1:
                 // Should have bailed out above.
@@ -1396,7 +1397,8 @@ bool V2Transport::ReceivedBytes(std::span<const uint8_t>& msg_bytes) noexcept
         // Can't read more than provided input.
         max_read = std::min(msg_bytes.size(), max_read);
         // Copy data to buffer.
-        m_recv_buffer.insert(m_recv_buffer.end(), UCharCast(msg_bytes.data()), UCharCast(msg_bytes.data() + max_read));
+        const auto src_bytes{std::as_bytes(msg_bytes.first(max_read))};
+        m_recv_buffer.insert(m_recv_buffer.end(), src_bytes.begin(), src_bytes.end());
         msg_bytes = msg_bytes.subspan(max_read);
 
         // Process data in the buffer.
@@ -1482,23 +1484,28 @@ CNetMessage V2Transport::GetReceivedMessage(NodeClock::time_point time, bool& re
     if (m_recv_state == RecvState::V1) return m_v1_fallback.GetReceivedMessage(time, reject_message);
 
     Assume(m_recv_state == RecvState::APP_READY);
-    std::span<const uint8_t> contents{m_recv_decode_buffer};
+    constexpr size_t PREFIX_OFFSET{BIP324Cipher::LENGTH_LEN + BIP324Cipher::HEADER_LEN};
+    Assume(m_recv_buffer.size() >= PREFIX_OFFSET);
+    std::span<const uint8_t> contents{MakeUCharSpan(m_recv_buffer).subspan(PREFIX_OFFSET)};
+    const size_t contents_len{contents.size()};
     auto msg_type = GetMessageType(contents);
     CNetMessage msg{DataStream{}};
     // Note that BIP324Cipher::EXPANSION also includes the length descriptor size.
-    msg.m_raw_message_size = m_recv_decode_buffer.size() + BIP324Cipher::EXPANSION;
+    msg.m_raw_message_size = contents_len + BIP324Cipher::EXPANSION;
     if (msg_type) {
         reject_message = false;
         msg.m_type = std::move(*msg_type);
         msg.m_time = time;
         msg.m_message_size = contents.size();
-        msg.m_recv.resize(contents.size());
-        std::copy(contents.begin(), contents.end(), UCharCast(msg.m_recv.data()));
+        const size_t payload_offset{PREFIX_OFFSET + (contents_len - contents.size())};
+        msg.m_recv = DataStream{std::move(m_recv_buffer)};
+        msg.m_recv.ignore(payload_offset);
+        m_recv_buffer.clear();
     } else {
-        LogDebug(BCLog::NET, "V2 transport error: invalid message type (%u bytes contents), peer=%d\n", m_recv_decode_buffer.size(), m_nodeid);
+        LogDebug(BCLog::NET, "V2 transport error: invalid message type (%u bytes contents), peer=%d\n", contents_len, m_nodeid);
         reject_message = true;
+        ClearShrink(m_recv_buffer);
     }
-    ClearShrink(m_recv_decode_buffer);
     SetReceiveState(RecvState::APP);
 
     return msg;
@@ -1513,23 +1520,25 @@ bool V2Transport::SetMessageToSend(CSerializedNetMsg& msg) noexcept
     // is available) and the send buffer is empty. This limits the number of messages in the send
     // buffer to just one, and leaves the responsibility for queueing them up to the caller.
     if (!(m_send_state == SendState::READY && m_send_buffer.empty())) return false;
-    // Construct contents (encoding message type + payload).
-    std::vector<uint8_t> contents;
+    // Encode message type prefix on the stack and encrypt prefix + payload directly into
+    // m_send_buffer without copying the payload into an intermediate buffer.
+    static_assert(1 + CMessageHeader::MESSAGE_TYPE_SIZE <= BIP324Cipher::MAX_PREFIX_LEN);
+    std::array<std::byte, 1 + CMessageHeader::MESSAGE_TYPE_SIZE> prefix{};
+    size_t prefix_len{0};
     auto short_message_id = V2_MESSAGE_MAP(msg.m_type);
     if (short_message_id) {
-        contents.resize(1 + msg.data.size());
-        contents[0] = *short_message_id;
-        std::copy(msg.data.begin(), msg.data.end(), contents.begin() + 1);
+        prefix[0] = std::byte{*short_message_id};
+        prefix_len = 1;
     } else {
-        // Initialize with zeroes, and then write the message type string starting at offset 1.
-        // This means contents[0] and the unused positions in contents[1..13] remain 0x00.
-        contents.resize(1 + CMessageHeader::MESSAGE_TYPE_SIZE + msg.data.size(), 0);
-        std::copy(msg.m_type.begin(), msg.m_type.end(), contents.data() + 1);
-        std::copy(msg.data.begin(), msg.data.end(), contents.begin() + 1 + CMessageHeader::MESSAGE_TYPE_SIZE);
+        prefix_len = 1 + CMessageHeader::MESSAGE_TYPE_SIZE;
+        Assume(msg.m_type.size() <= CMessageHeader::MESSAGE_TYPE_SIZE);
+        for (size_t i = 0; i < msg.m_type.size(); ++i) {
+            prefix[1 + i] = std::byte{static_cast<uint8_t>(msg.m_type[i])};
+        }
     }
     // Construct ciphertext in send buffer.
-    m_send_buffer.resize(contents.size() + BIP324Cipher::EXPANSION);
-    m_cipher.Encrypt(MakeByteSpan(contents), {}, false, MakeWritableByteSpan(m_send_buffer));
+    m_send_buffer.resize(prefix_len + msg.data.size() + BIP324Cipher::EXPANSION);
+    m_cipher.Encrypt(std::span{prefix}.first(prefix_len), MakeByteSpan(msg.data), {}, false, MakeWritableByteSpan(m_send_buffer));
     m_send_type = msg.m_type;
     // Release memory
     ClearShrink(msg.data);

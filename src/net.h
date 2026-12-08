@@ -525,9 +525,9 @@ private:
 
         /** Application packet.
          *
-         * A packet is received, and decrypted/verified. If that succeeds, the state becomes
-         * APP_READY and the decrypted contents is kept in m_recv_decode_buffer until it is
-         * retrieved as a message by GetReceivedMessage(). */
+         * A packet is received, and decrypted/verified in-place. If that succeeds, the state becomes
+         * APP_READY and the decrypted contents remain in m_recv_buffer until moved into a
+         * CNetMessage by GetReceivedMessage(). */
         APP,
 
         /** Nothing (an application packet is available for GetReceivedMessage()).
@@ -599,12 +599,11 @@ private:
     /** In {VERSION, APP}, the decrypted packet length, if m_recv_buffer.size() >=
      *  BIP324Cipher::LENGTH_LEN. Unspecified otherwise. */
     uint32_t m_recv_len GUARDED_BY(m_recv_mutex) {0};
-    /** Receive buffer; meaning is determined by m_recv_state. */
-    std::vector<uint8_t> m_recv_buffer GUARDED_BY(m_recv_mutex);
+    /** Receive buffer; meaning is determined by m_recv_state. Uses SerializeData so verified
+     *  application packets can be decrypted in-place and moved directly into DataStream. */
+    SerializeData m_recv_buffer GUARDED_BY(m_recv_mutex);
     /** AAD expected in next received packet (currently used only for garbage). */
-    std::vector<uint8_t> m_recv_aad GUARDED_BY(m_recv_mutex);
-    /** Buffer to put decrypted contents in, for converting to CNetMessage. */
-    std::vector<uint8_t> m_recv_decode_buffer GUARDED_BY(m_recv_mutex);
+    SerializeData m_recv_aad GUARDED_BY(m_recv_mutex);
     /** Current receiver state. */
     RecvState m_recv_state GUARDED_BY(m_recv_mutex);
 

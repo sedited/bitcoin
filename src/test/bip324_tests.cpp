@@ -300,4 +300,58 @@ BOOST_AUTO_TEST_CASE(packet_test_vectors) {
         "1a7f3fb83ad2b050b663b8df6b7c2cc2d8e169a869a58bf7ef5ab5db97a505c84a812e100d9445da4fc39a1176d6aed3995f6868631224b86f10603217c8d13270e0c6d054ad9e0d0b7dc0c8e59a37cd05a0a45faa14b4ffc8d12b641f62e6f1b71c1f72b737e9ce3fe74be779b25e70bf11d98766b3876d0fa28d3c669087fc");
 }
 
+BOOST_AUTO_TEST_CASE(two_span_encrypt_and_inplace_decrypt)
+{
+    SelectParams(ChainType::MAIN);
+    CKey k1, k2;
+    k1.MakeNewKey(true);
+    k2.MakeNewKey(true);
+    std::array<std::byte, 32> ent1{}, ent2{};
+    m_rng.fillrand(ent1);
+    m_rng.fillrand(ent2);
+
+    BIP324Cipher enc_single{k1, ent1};
+    BIP324Cipher enc_split{k1, ent1};
+    BIP324Cipher dec{k2, ent2};
+    enc_single.Initialize(dec.GetOurPubKey(), /*initiator=*/true);
+    enc_split.Initialize(dec.GetOurPubKey(), /*initiator=*/true);
+    dec.Initialize(enc_single.GetOurPubKey(), /*initiator=*/false);
+
+    for (size_t prefix_len : {size_t{0}, size_t{1}, size_t{13}}) {
+        for (size_t payload_len : {size_t{0}, size_t{1}, size_t{63}, size_t{64}, size_t{517}, size_t{65537}}) {
+            std::vector<std::byte> prefix(prefix_len);
+            std::vector<std::byte> payload(payload_len);
+            std::vector<std::byte> aad(prefix_len == 1 ? 19 : 0);
+            m_rng.fillrand(prefix);
+            m_rng.fillrand(payload);
+            m_rng.fillrand(aad);
+
+            std::vector<std::byte> combined;
+            combined.reserve(prefix_len + payload_len);
+            combined.insert(combined.end(), prefix.begin(), prefix.end());
+            combined.insert(combined.end(), payload.begin(), payload.end());
+
+            const bool ignore{(payload_len & 1) != 0};
+            std::vector<std::byte> ct_single(combined.size() + BIP324Cipher::EXPANSION);
+            std::vector<std::byte> ct_split(combined.size() + BIP324Cipher::EXPANSION);
+            enc_single.Encrypt(combined, aad, ignore, ct_single);
+            enc_split.Encrypt(prefix, payload, aad, ignore, ct_split);
+            BOOST_CHECK(ct_single == ct_split);
+
+            // Decrypt in-place inside ct_split (mirroring V2Transport).
+            const uint32_t dec_len = dec.DecryptLength(std::span{ct_split}.first(BIP324Cipher::LENGTH_LEN));
+            BOOST_REQUIRE_EQUAL(dec_len, combined.size());
+            bool dec_ignore{false};
+            constexpr size_t OFFSET{BIP324Cipher::LENGTH_LEN + BIP324Cipher::HEADER_LEN};
+            BOOST_REQUIRE(dec.Decrypt(
+                std::span{ct_split}.subspan(BIP324Cipher::LENGTH_LEN),
+                aad,
+                dec_ignore,
+                std::span{ct_split}.subspan(OFFSET, dec_len)));
+            BOOST_CHECK_EQUAL(dec_ignore, ignore);
+            BOOST_CHECK(std::ranges::equal(std::span{ct_split}.subspan(OFFSET, dec_len), combined));
+        }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

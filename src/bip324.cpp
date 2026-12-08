@@ -72,18 +72,27 @@ void BIP324Cipher::Initialize(const EllSwiftPubKey& their_pubkey, bool initiator
 
 void BIP324Cipher::Encrypt(std::span<const std::byte> contents, std::span<const std::byte> aad, bool ignore, std::span<std::byte> output) noexcept
 {
-    assert(output.size() == contents.size() + EXPANSION);
+    Encrypt({}, contents, aad, ignore, output);
+}
+
+void BIP324Cipher::Encrypt(std::span<const std::byte> prefix, std::span<const std::byte> payload, std::span<const std::byte> aad, bool ignore, std::span<std::byte> output) noexcept
+{
+    assert(prefix.size() <= MAX_PREFIX_LEN);
+    const size_t total_len{prefix.size() + payload.size()};
+    assert(output.size() == total_len + EXPANSION);
 
     // Encrypt length.
     std::byte len[LENGTH_LEN];
-    len[0] = std::byte{(uint8_t)(contents.size() & 0xFF)};
-    len[1] = std::byte{(uint8_t)((contents.size() >> 8) & 0xFF)};
-    len[2] = std::byte{(uint8_t)((contents.size() >> 16) & 0xFF)};
+    len[0] = std::byte{static_cast<uint8_t>(total_len & 0xFF)};
+    len[1] = std::byte{static_cast<uint8_t>((total_len >> 8) & 0xFF)};
+    len[2] = std::byte{static_cast<uint8_t>((total_len >> 16) & 0xFF)};
     m_send_l_cipher->Crypt(len, output.first(LENGTH_LEN));
 
-    // Encrypt plaintext.
-    std::byte header[HEADER_LEN] = {ignore ? IGNORE_BIT : std::byte{0}};
-    m_send_p_cipher->Encrypt(header, contents, aad, output.subspan(LENGTH_LEN));
+    // Encrypt plaintext (combining header + short message-type prefix on the stack to avoid copying payload).
+    std::array<std::byte, HEADER_LEN + MAX_PREFIX_LEN> header_and_prefix;
+    header_and_prefix[0] = ignore ? IGNORE_BIT : std::byte{0};
+    std::copy(prefix.begin(), prefix.end(), header_and_prefix.begin() + HEADER_LEN);
+    m_send_p_cipher->Encrypt(std::span{header_and_prefix}.first(HEADER_LEN + prefix.size()), payload, aad, output.subspan(LENGTH_LEN));
 }
 
 uint32_t BIP324Cipher::DecryptLength(std::span<const std::byte> input) noexcept
