@@ -107,7 +107,7 @@ inline constexpr bool DEFAULT_FORCEDNSSEED{false};
 inline constexpr bool DEFAULT_DNSSEED{true};
 inline constexpr bool DEFAULT_FIXEDSEEDS{true};
 inline constexpr size_t DEFAULT_MAXRECEIVEBUFFER = 5 * 1000;
-inline constexpr size_t DEFAULT_MAXSENDBUFFER    = 1 * 1000;
+inline constexpr size_t DEFAULT_MAXSENDBUFFER    = 8 * 1000;
 
 /** Default per-connection receive flood buffer for outbound peers, scaled continuously with host RAM and outbound slot count. */
 size_t DefaultOutboundReceiveBufferSize(std::optional<uint64_t> total_ram_bytes, size_t max_outbound_slots);
@@ -1165,6 +1165,7 @@ public:
         {
             LOCK(m_total_bytes_sent_mutex);
             nMaxOutboundLimit = connOptions.nMaxOutboundLimit;
+            m_has_max_outbound_limit.store(nMaxOutboundLimit > 0, std::memory_order_relaxed);
         }
         vWhitelistedRangeIncoming = connOptions.vWhitelistedRangeIncoming;
         vWhitelistedRangeOutgoing = connOptions.vWhitelistedRangeOutgoing;
@@ -1384,6 +1385,7 @@ public:
         m_ibd_block_relay_target.store(in_ibd ? m_max_ibd_block_relay : 0, std::memory_order_relaxed);
     }
     int GetIBDBlockRelayTarget() const { return m_ibd_block_relay_target.load(std::memory_order_relaxed); }
+    size_t GetSendBufferSize() const { return nSendBufferMaxSize; }
     int GetMaxIBDBlockRelayCount() const { return m_max_ibd_block_relay; }
     /**
      * If we are at capacity for inbound tx-relay peers, attempt to evict one.
@@ -1711,12 +1713,13 @@ private:
     // Network usage totals
     mutable Mutex m_total_bytes_sent_mutex;
     std::atomic<uint64_t> nTotalBytesRecv{0};
-    uint64_t nTotalBytesSent GUARDED_BY(m_total_bytes_sent_mutex) {0};
+    std::atomic<uint64_t> m_total_bytes_sent{0};
+    std::atomic<bool> m_has_max_outbound_limit{false};
 
     // outbound limit & stats
     uint64_t nMaxOutboundTotalBytesSentInCycle GUARDED_BY(m_total_bytes_sent_mutex) {0};
     std::chrono::seconds nMaxOutboundCycleStartTime GUARDED_BY(m_total_bytes_sent_mutex) {0};
-    uint64_t nMaxOutboundLimit GUARDED_BY(m_total_bytes_sent_mutex);
+    uint64_t nMaxOutboundLimit GUARDED_BY(m_total_bytes_sent_mutex){0};
 
     // P2P timeout in seconds
     std::chrono::seconds m_peer_connect_timeout;

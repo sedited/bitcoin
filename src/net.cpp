@@ -2254,7 +2254,11 @@ void CConnman::ServiceNodeIo(CNode& node, bool recv_set, bool send_set, bool err
 
     if (send_set) {
         // Send data
+        const bool was_pause_send{node.fPauseSend.load()};
         auto [bytes_sent, data_left] = WITH_LOCK(node.cs_vSend, return SocketSendData(node));
+        if (was_pause_send && !node.fPauseSend.load()) {
+            WakeMessageHandler();
+        }
         if (bytes_sent) {
             RecordBytesSent(bytes_sent);
 
@@ -4495,10 +4499,11 @@ void CConnman::RecordBytesRecv(uint64_t bytes)
 
 void CConnman::RecordBytesSent(uint64_t bytes)
 {
+    m_total_bytes_sent.fetch_add(bytes, std::memory_order_relaxed);
+    if (!m_has_max_outbound_limit.load(std::memory_order_relaxed)) return;
+
     AssertLockNotHeld(m_total_bytes_sent_mutex);
     LOCK(m_total_bytes_sent_mutex);
-
-    nTotalBytesSent += bytes;
 
     const auto now = GetTime<std::chrono::seconds>();
     if (nMaxOutboundCycleStartTime + MAX_UPLOAD_TIMEFRAME < now)
@@ -4547,6 +4552,8 @@ std::chrono::seconds CConnman::GetMaxOutboundTimeLeftInCycle_() const
 
 bool CConnman::OutboundTargetReached(bool historicalBlockServingLimit) const
 {
+    if (!m_has_max_outbound_limit.load(std::memory_order_relaxed)) return false;
+
     AssertLockNotHeld(m_total_bytes_sent_mutex);
     LOCK(m_total_bytes_sent_mutex);
     if (nMaxOutboundLimit == 0)
@@ -4583,9 +4590,7 @@ uint64_t CConnman::GetTotalBytesRecv() const
 
 uint64_t CConnman::GetTotalBytesSent() const
 {
-    AssertLockNotHeld(m_total_bytes_sent_mutex);
-    LOCK(m_total_bytes_sent_mutex);
-    return nTotalBytesSent;
+    return m_total_bytes_sent.load(std::memory_order_relaxed);
 }
 
 ServiceFlags CConnman::GetLocalServices() const
