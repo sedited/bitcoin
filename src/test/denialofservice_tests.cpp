@@ -20,6 +20,7 @@
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
 #include <test/util/time.h>
+#include <test/util/validation.h>
 #include <util/string.h>
 #include <util/time.h>
 #include <validation.h>
@@ -296,6 +297,74 @@ BOOST_FIXTURE_TEST_CASE(block_relay_only_eviction, OutboundTest)
     }
     BOOST_CHECK(vNodes[max_outbound_block_relay - 1]->fDisconnect == true);
     BOOST_CHECK(vNodes.back()->fDisconnect == false);
+
+    for (const CNode* node : vNodes) {
+        peerLogic->FinalizeNode(*node);
+    }
+    connman->ClearTestNodes();
+}
+
+BOOST_FIXTURE_TEST_CASE(temp_ibd_helper_isolation_and_teardown, OutboundTest)
+{
+    NodeId id{0};
+    auto connman = std::make_unique<ConnmanTestMsg>(0x1337, 0x1337, *m_node.addrman, *m_node.netgroupman, Params());
+    auto peerLogic = PeerManager::make(*connman, *m_node.addrman, nullptr, *m_node.chainman, *m_node.mempool, *m_node.warnings, {});
+
+    CConnman::Options options;
+    options.m_max_automatic_connections = DEFAULT_MAX_PEER_CONNECTIONS;
+    connman->Init(options);
+    BOOST_CHECK_EQUAL(connman->GetMaxIBDBlockRelayCount(), MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS);
+
+    // Tight -maxconnections leaves zero temporary IBD helper slots so permanent slots are preserved.
+    {
+        CConnman::Options small_opts;
+        small_opts.m_max_automatic_connections = MAX_OUTBOUND_FULL_RELAY_CONNECTIONS + MAX_BLOCK_RELAY_ONLY_CONNECTIONS + MAX_FEELER_CONNECTIONS;
+        ConnmanTestMsg small_connman{0x1337, 0x1337, *m_node.addrman, *m_node.netgroupman, Params()};
+        small_connman.Init(small_opts);
+        BOOST_CHECK_EQUAL(small_connman.GetMaxIBDBlockRelayCount(), 0);
+    }
+
+    std::vector<CNode*> vNodes;
+    // Add the 2 permanent block-relay peers plus 2 temporary IBD helpers.
+    for (int i = 0; i < MAX_BLOCK_RELAY_ONLY_CONNECTIONS; ++i) {
+        AddRandomOutboundPeer(id, vNodes, *peerLogic, *connman, ConnectionType::BLOCK_RELAY);
+    }
+    for (int i = 0; i < 2; ++i) {
+        CAddress addr;
+        while (!addr.IsRoutable()) addr = CAddress(ip(m_rng.randbits(32)), NODE_NONE);
+        vNodes.emplace_back(new CNode{id++, nullptr, addr, 0, 0, CAddress(), "",
+                                      ConnectionType::BLOCK_RELAY, false, 0,
+                                      CNodeOptions{.temp_ibd_helper = true}});
+        CNode& node = *vNodes.back();
+        node.SetCommonVersion(PROTOCOL_VERSION);
+        peerLogic->InitializeNode(node, ServiceFlags(NODE_NETWORK | NODE_WITNESS));
+        node.fSuccessfullyConnected = true;
+        connman->AddTestNode(node);
+    }
+
+    // Temporary IBD helpers must not inflate permanent GetExtraBlockRelayCount().
+    BOOST_CHECK_EQUAL(connman->GetExtraBlockRelayCount(), 0);
+
+    // While in IBD: temporary helpers stay active and permanent peers are untouched.
+    BOOST_REQUIRE(m_node.chainman->IsInitialBlockDownload());
+    peerLogic->CheckForStaleTipAndEvictPeers();
+    BOOST_CHECK_EQUAL(connman->GetIBDBlockRelayTarget(), MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS);
+    for (const CNode* node : vNodes) {
+        BOOST_CHECK(!node->fDisconnect);
+    }
+
+    // Once IBD finishes: target drops to 0, temporary helpers disconnect cleanly,
+    // and permanent block-relay peers remain connected.
+    static_cast<TestChainstateManager&>(*m_node.chainman).JumpOutOfIbd();
+    BOOST_REQUIRE(!m_node.chainman->IsInitialBlockDownload());
+    peerLogic->CheckForStaleTipAndEvictPeers();
+    BOOST_CHECK_EQUAL(connman->GetIBDBlockRelayTarget(), 0);
+    for (int i = 0; i < MAX_BLOCK_RELAY_ONLY_CONNECTIONS; ++i) {
+        BOOST_CHECK(!vNodes[i]->fDisconnect);
+    }
+    for (size_t i = MAX_BLOCK_RELAY_ONLY_CONNECTIONS; i < vNodes.size(); ++i) {
+        BOOST_CHECK(vNodes[i]->fDisconnect);
+    }
 
     for (const CNode* node : vNodes) {
         peerLogic->FinalizeNode(*node);

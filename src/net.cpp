@@ -413,7 +413,8 @@ CNode* CConnman::ConnectNode(CAddress addrConnect,
                              bool fCountFailure,
                              ConnectionType conn_type,
                              bool use_v2transport,
-                             const std::optional<Proxy>& proxy_override)
+                             const std::optional<Proxy>& proxy_override,
+                             bool temp_ibd_helper)
 {
     AssertLockNotHeld(m_nodes_mutex);
     AssertLockNotHeld(m_unused_i2p_sessions_mutex);
@@ -580,6 +581,7 @@ CNode* CConnman::ConnectNode(CAddress addrConnect,
                                     .i2p_sam_session = std::move(i2p_transient_session),
                                     .recv_flood_size = m_outbound_recv_flood_size,
                                     .use_v2transport = use_v2transport,
+                                    .temp_ibd_helper = temp_ibd_helper,
                                 });
         pnode->AddRef();
 
@@ -1966,9 +1968,9 @@ bool CConnman::AddConnection(const std::string& address, ConnectionType conn_typ
         break;
     } // no default case, so the compiler can warn about missing cases
 
-    // Count existing connections
+    // Count existing connections (temporary IBD helpers are tracked in their own pool).
     int existing_connections = WITH_LOCK(m_nodes_mutex,
-                                         return std::count_if(m_nodes.begin(), m_nodes.end(), [conn_type](CNode* node) { return node->m_conn_type == conn_type; }););
+                                         return std::count_if(m_nodes.begin(), m_nodes.end(), [conn_type](CNode* node) { return node->m_conn_type == conn_type && !node->IsTempIBDHelperConn(); }););
 
     // Max connections of specified type already exist
     if (max_connections != std::nullopt && existing_connections >= max_connections) return false;
@@ -2029,7 +2031,8 @@ void CConnman::DisconnectNodes()
                         .grant = std::move(pnode->grantOutbound),
                         .destination = pnode->m_dest,
                         .conn_type = pnode->m_conn_type,
-                        .use_v2transport = false});
+                        .use_v2transport = false,
+                        .temp_ibd_helper = pnode->IsTempIBDHelperConn()});
                     LogDebug(BCLog::NET, "retrying with v1 transport protocol for peer=%d\n", pnode->GetId());
                 }
 
@@ -2696,7 +2699,7 @@ int CConnman::GetExtraBlockRelayCount() const
     {
         LOCK(m_nodes_mutex);
         for (const CNode* pnode : m_nodes) {
-            if (pnode->fSuccessfullyConnected && !pnode->fDisconnect && pnode->IsBlockOnlyConn()) {
+            if (pnode->fSuccessfullyConnected && !pnode->fDisconnect && pnode->IsBlockOnlyConn() && !pnode->IsTempIBDHelperConn()) {
                 ++block_relay_peers;
             }
         }
@@ -2888,6 +2891,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         // Only connect out to one peer per ipv4/ipv6 network group (/16 for IPv4).
         int nOutboundFullRelay = 0;
         int nOutboundBlockRelay = 0;
+        int nOutboundIBDHelper = 0;
         int outbound_privacy_network_peers = 0;
         std::set<std::vector<unsigned char>> outbound_ipv46_peer_netgroups;
 
@@ -2895,7 +2899,13 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
             LOCK(m_nodes_mutex);
             for (const CNode* pnode : m_nodes) {
                 if (pnode->IsFullOutboundConn()) nOutboundFullRelay++;
-                if (pnode->IsBlockOnlyConn()) nOutboundBlockRelay++;
+                if (pnode->IsBlockOnlyConn()) {
+                    if (pnode->IsTempIBDHelperConn()) {
+                        nOutboundIBDHelper++;
+                    } else {
+                        nOutboundBlockRelay++;
+                    }
+                }
 
                 // Make sure our persistent outbound slots to ipv4/ipv6 peers belong to different netgroups.
                 switch (pnode->m_conn_type) {
@@ -2940,30 +2950,36 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         auto now = GetTime<std::chrono::microseconds>();
         bool anchor = false;
         bool fFeeler = false;
+        bool temp_ibd_helper = false;
         std::optional<Network> preferred_net;
 
         // Determine what type of connection to open. Opening
         // BLOCK_RELAY connections to addresses from anchors.dat gets the highest
-        // priority. Then we open OUTBOUND_FULL_RELAY priority until we
-        // meet our full-relay capacity. Then we open BLOCK_RELAY connection
-        // until we hit our block-relay-only peer limit.
-        // GetTryNewOutboundPeer() gets set when a stale tip is detected, so we
-        // try opening an additional OUTBOUND_FULL_RELAY connection. If none of
-        // these conditions are met, check to see if it's time to try an extra
-        // block-relay-only peer (to confirm our tip is current, see below) or the next_feeler
-        // timer to decide if we should open a FEELER.
+        // priority. Then we open OUTBOUND_FULL_RELAY connections (interleaving
+        // temporary IBD block-relay helpers once at least two permanent full-relay
+        // peers are connected so permanent peer diversity always leads). Then we
+        // open permanent BLOCK_RELAY connections, followed by remaining temporary
+        // IBD helpers while in IBD.
 
         // Only consume anchors while the network is active; otherwise they would be
         // popped and then dropped by OpenNetworkConnection(), losing them for the
         // next activation and for the dump at shutdown.
         const bool have_anchors{fNetworkActive && WITH_LOCK(m_anchors_mutex, return !m_anchors.empty())};
+        const int ibd_helper_target{m_ibd_block_relay_target.load(std::memory_order_relaxed)};
         if (have_anchors && (nOutboundBlockRelay < m_max_outbound_block_relay)) {
             conn_type = ConnectionType::BLOCK_RELAY;
             anchor = true;
+        } else if (nOutboundFullRelay >= 2 && nOutboundFullRelay < m_max_outbound_full_relay &&
+                   nOutboundIBDHelper < ibd_helper_target && nOutboundIBDHelper < nOutboundFullRelay) {
+            conn_type = ConnectionType::BLOCK_RELAY;
+            temp_ibd_helper = true;
         } else if (nOutboundFullRelay < m_max_outbound_full_relay) {
             // OUTBOUND_FULL_RELAY
         } else if (nOutboundBlockRelay < m_max_outbound_block_relay) {
             conn_type = ConnectionType::BLOCK_RELAY;
+        } else if (nOutboundIBDHelper < ibd_helper_target) {
+            conn_type = ConnectionType::BLOCK_RELAY;
+            temp_ibd_helper = true;
         } else if (GetTryNewOutboundPeer()) {
             // OUTBOUND_FULL_RELAY
         } else if (now > next_extra_block_relay && m_start_extra_block_relay_peers) {
@@ -3141,13 +3157,28 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
             const bool count_failures{((int)outbound_ipv46_peer_netgroups.size() + outbound_privacy_network_peers) >= std::min(m_max_automatic_connections - 1, 2)};
             // Use BIP324 transport when both us and them have NODE_V2_P2P set.
             const bool use_v2transport(addrConnect.nServices & GetLocalServices() & NODE_P2P_V2);
-            OpenNetworkConnection(/*addrConnect=*/addrConnect,
-                                  /*fCountFailure=*/count_failures,
-                                  /*grant_outbound=*/std::move(grant),
-                                  /*pszDest=*/nullptr,
-                                  /*conn_type=*/conn_type,
-                                  /*use_v2transport=*/use_v2transport,
-                                  /*proxy_override=*/std::nullopt);
+            if (temp_ibd_helper) {
+                CountingSemaphoreGrant<> ibd_grant(*semIBDHelpers, /*fTry=*/true);
+                if (!ibd_grant) continue;
+                grant.Release();
+                OpenNetworkConnection(/*addrConnect=*/addrConnect,
+                                      /*fCountFailure=*/count_failures,
+                                      /*grant_outbound=*/std::move(ibd_grant),
+                                      /*pszDest=*/nullptr,
+                                      /*conn_type=*/conn_type,
+                                      /*use_v2transport=*/use_v2transport,
+                                      /*proxy_override=*/std::nullopt,
+                                      /*temp_ibd_helper=*/true);
+            } else {
+                OpenNetworkConnection(/*addrConnect=*/addrConnect,
+                                      /*fCountFailure=*/count_failures,
+                                      /*grant_outbound=*/std::move(grant),
+                                      /*pszDest=*/nullptr,
+                                      /*conn_type=*/conn_type,
+                                      /*use_v2transport=*/use_v2transport,
+                                      /*proxy_override=*/std::nullopt,
+                                      /*temp_ibd_helper=*/false);
+            }
         }
     }
 }
@@ -3158,7 +3189,7 @@ std::vector<CAddress> CConnman::GetCurrentBlockRelayOnlyConns() const
     std::vector<CAddress> ret;
     LOCK(m_nodes_mutex);
     for (const CNode* pnode : m_nodes) {
-        if (pnode->IsBlockOnlyConn()) {
+        if (pnode->IsBlockOnlyConn() && !pnode->IsTempIBDHelperConn()) {
             ret.push_back(pnode->addr);
         }
     }
@@ -3272,7 +3303,8 @@ bool CConnman::OpenNetworkConnection(const CAddress& addrConnect,
                                      const char* pszDest,
                                      ConnectionType conn_type,
                                      bool use_v2transport,
-                                     const std::optional<Proxy>& proxy_override)
+                                     const std::optional<Proxy>& proxy_override,
+                                     bool temp_ibd_helper)
 {
     AssertLockNotHeld(m_nodes_mutex);
     AssertLockNotHeld(m_unused_i2p_sessions_mutex);
@@ -3296,7 +3328,7 @@ bool CConnman::OpenNetworkConnection(const CAddress& addrConnect,
         return false;
     }
 
-    CNode* pnode = ConnectNode(addrConnect, pszDest, fCountFailure, conn_type, use_v2transport, proxy_override);
+    CNode* pnode = ConnectNode(addrConnect, pszDest, fCountFailure, conn_type, use_v2transport, proxy_override, temp_ibd_helper);
 
     if (!pnode)
         return false;
@@ -3822,6 +3854,9 @@ bool CConnman::Start(CScheduler& scheduler, const Options& connOptions)
         // initialize semaphore
         semAddnode = std::make_unique<std::counting_semaphore<>>(m_max_addnode);
     }
+    if (semIBDHelpers == nullptr) {
+        semIBDHelpers = std::make_unique<std::counting_semaphore<>>(m_max_ibd_block_relay);
+    }
 
     //
     // Start threads
@@ -3927,6 +3962,12 @@ void CConnman::Interrupt()
         }
     }
 
+    if (semIBDHelpers) {
+        for (int i = 0; i < m_max_ibd_block_relay; ++i) {
+            semIBDHelpers->release();
+        }
+    }
+
     if (semAddnode) {
         for (int i=0; i<m_max_addnode; i++) {
             semAddnode->release();
@@ -4007,6 +4048,7 @@ void CConnman::StopNodes()
     WITH_LOCK(m_reconnections_mutex, m_reconnections.clear());
     vhListenSocket.clear();
     semOutbound.reset();
+    semIBDHelpers.reset();
     semAddnode.reset();
 }
 
@@ -4341,6 +4383,7 @@ CNode::CNode(NodeId idIn,
       nKeyedNetGroup{nKeyedNetGroupIn},
       m_network_key{network_key},
       m_conn_type{conn_type_in},
+      m_is_temp_ibd_helper{node_opts.temp_ibd_helper},
       id{idIn},
       nLocalHostNonce{nLocalHostNonceIn},
       m_recv_flood_size{node_opts.recv_flood_size},
@@ -4536,7 +4579,8 @@ void CConnman::PerformReconnections()
                               item.destination.empty() ? nullptr : item.destination.c_str(),
                               item.conn_type,
                               item.use_v2transport,
-                              item.proxy_override);
+                              item.proxy_override,
+                              item.temp_ibd_helper);
     }
 }
 

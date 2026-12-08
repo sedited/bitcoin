@@ -76,6 +76,8 @@ inline constexpr int MAX_OUTBOUND_FULL_RELAY_CONNECTIONS = 8;
 inline constexpr int MAX_ADDNODE_CONNECTIONS = 8;
 /** Maximum number of block-relay-only outgoing connections */
 inline constexpr int MAX_BLOCK_RELAY_ONLY_CONNECTIONS = 2;
+/** Maximum number of temporary block-relay-only helper connections opened during IBD */
+inline constexpr int MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS = 8;
 /** Maximum number of feeler connections */
 inline constexpr int MAX_FEELER_CONNECTIONS = 1;
 /** Maximum number of private broadcast connections */
@@ -682,6 +684,7 @@ struct CNodeOptions
     bool prefer_evict = false;
     size_t recv_flood_size{DEFAULT_MAXRECEIVEBUFFER * 1000};
     bool use_v2transport = false;
+    bool temp_ibd_helper = false;
 };
 
 /** Information about a peer */
@@ -763,6 +766,9 @@ public:
     const uint64_t m_network_key;
 
     const ConnectionType m_conn_type;
+    //! Temporary block-relay-only helper peer opened exclusively to accelerate IBD.
+    //! Kept strictly distinct from permanent OUTBOUND_FULL_RELAY and BLOCK_RELAY peers.
+    const bool m_is_temp_ibd_helper;
 
     /** Move all messages from the received queue to the processing queue. */
     void MarkReceivedMsgsForProcessing()
@@ -831,6 +837,8 @@ public:
     bool IsBlockOnlyConn() const {
         return m_conn_type == ConnectionType::BLOCK_RELAY;
     }
+
+    bool IsTempIBDHelperConn() const { return m_is_temp_ibd_helper; }
 
     bool IsFeelerConn() const {
         return m_conn_type == ConnectionType::FEELER;
@@ -1139,6 +1147,7 @@ public:
         m_max_outbound_block_relay = std::min(MAX_BLOCK_RELAY_ONLY_CONNECTIONS, m_max_automatic_connections - m_max_outbound_full_relay);
         m_max_automatic_outbound = m_max_outbound_full_relay + m_max_outbound_block_relay + m_max_feeler;
         m_max_inbound = std::max(0, m_max_automatic_connections - m_max_automatic_outbound);
+        m_max_ibd_block_relay = std::min(MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS, m_max_inbound);
         m_max_inbound_full_relay = std::max(0, static_cast<int>(connOptions.m_full_relay_inbound_percent / 100.0 * m_max_inbound));
         m_use_addrman_outgoing = connOptions.m_use_addrman_outgoing;
         m_client_interface = connOptions.uiInterface;
@@ -1146,7 +1155,7 @@ public:
         m_msgproc = connOptions.m_msgproc;
         nSendBufferMaxSize = connOptions.nSendBufferMaxSize;
         nReceiveFloodSize = connOptions.nReceiveFloodSize;
-        const size_t outbound_slots{static_cast<size_t>(std::max(1, m_max_outbound_full_relay + m_max_outbound_block_relay))};
+        const size_t outbound_slots{static_cast<size_t>(std::max(1, m_max_outbound_full_relay + m_max_outbound_block_relay + m_max_ibd_block_relay))};
         m_outbound_recv_flood_size = connOptions.nOutboundReceiveFloodSize
             ? connOptions.nOutboundReceiveFloodSize
             : (connOptions.m_total_ram_bytes
@@ -1222,7 +1231,8 @@ public:
                                const char* pszDest,
                                ConnectionType conn_type,
                                bool use_v2transport,
-                               const std::optional<Proxy>& proxy_override)
+                               const std::optional<Proxy>& proxy_override,
+                               bool temp_ibd_helper = false)
         EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex, !m_unused_i2p_sessions_mutex);
 
     /// Group of private broadcast related members.
@@ -1367,6 +1377,14 @@ public:
     int GetExtraFullOutboundCount() const EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
     // Count the number of block-relay-only peers we have over our limit.
     int GetExtraBlockRelayCount() const EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
+
+    /** Enable or disable the temporary IBD block-relay helper slot target. */
+    void SetIBDBlockRelayActive(bool in_ibd)
+    {
+        m_ibd_block_relay_target.store(in_ibd ? m_max_ibd_block_relay : 0, std::memory_order_relaxed);
+    }
+    int GetIBDBlockRelayTarget() const { return m_ibd_block_relay_target.load(std::memory_order_relaxed); }
+    int GetMaxIBDBlockRelayCount() const { return m_max_ibd_block_relay; }
     /**
      * If we are at capacity for inbound tx-relay peers, attempt to evict one.
      * @param[in]   protect_peer      NodeId of a peer we want to protect
@@ -1612,7 +1630,8 @@ private:
                        bool fCountFailure,
                        ConnectionType conn_type,
                        bool use_v2transport,
-                       const std::optional<Proxy>& proxy_override)
+                       const std::optional<Proxy>& proxy_override,
+                       bool temp_ibd_helper = false)
         EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex, !m_unused_i2p_sessions_mutex);
 
     void AddWhitelistPermissionFlags(NetPermissionFlags& flags, std::optional<CNetAddr> addr, const std::vector<NetWhitelistPermissions>& ranges) const;
@@ -1745,6 +1764,7 @@ private:
 
     std::unique_ptr<std::counting_semaphore<>> semOutbound;
     std::unique_ptr<std::counting_semaphore<>> semAddnode;
+    std::unique_ptr<std::counting_semaphore<>> semIBDHelpers;
 
     /**
      * Maximum number of automatic connections permitted, excluding manual
@@ -1764,6 +1784,8 @@ private:
     // How many block-relay only outbound peers we want
     // We do not relay tx or addr messages with these peers
     int m_max_outbound_block_relay;
+    int m_max_ibd_block_relay{0};
+    std::atomic<int> m_ibd_block_relay_target{0};
 
     int m_max_addnode{MAX_ADDNODE_CONNECTIONS};
     int m_max_feeler{MAX_FEELER_CONNECTIONS};
@@ -1884,6 +1906,7 @@ private:
         std::string destination;
         ConnectionType conn_type;
         bool use_v2transport;
+        bool temp_ibd_helper{false};
     };
 
     /**

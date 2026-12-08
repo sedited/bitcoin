@@ -2076,7 +2076,7 @@ void PeerManagerImpl::InitializeNode(const CNode& node, ServiceFlags our_service
     {
         LOCK(cs_main); // For m_node_states
         m_node_states.try_emplace(m_node_states.end(), nodeid);
-        m_block_download_scheduler.AddPeer(nodeid, /*is_temp_ibd_helper=*/false, GetTime<std::chrono::microseconds>());
+        m_block_download_scheduler.AddPeer(nodeid, node.IsTempIBDHelperConn(), GetTime<std::chrono::microseconds>());
     }
     WITH_LOCK(m_tx_download_mutex, m_txdownloadman.CheckIsEmpty(nodeid));
 
@@ -2540,6 +2540,7 @@ void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
     // don't want them to get out of sync due to drift in the scheduler, so we
     // combine them in one function and schedule at the quicker (peer-eviction)
     // timer.
+    m_connman.SetIBDBlockRelayActive(m_chainman.IsInitialBlockDownload());
     static_assert(EXTRA_PEER_CHECK_INTERVAL < STALE_CHECK_INTERVAL, "peer eviction timer should be less than stale tip check timer");
     scheduler.scheduleEvery([this] { this->CheckForStaleTipAndEvictPeers(); }, std::chrono::seconds{EXTRA_PEER_CHECK_INTERVAL});
 
@@ -2692,6 +2693,7 @@ void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlock
         m_connman.WakeMessageHandler();
         return;
     }
+    m_connman.SetIBDBlockRelayActive(false);
 
     // Find the hashes of all blocks that weren't previously in the best chain.
     std::vector<uint256> vHashes;
@@ -6423,7 +6425,7 @@ void PeerManagerImpl::EvictExtraOutboundPeers(NodeClock::time_point now)
         std::pair<NodeId, std::chrono::seconds> youngest_peer{-1, 0}, next_youngest_peer{-1, 0};
 
         m_connman.ForEachNode([&](CNode* pnode) {
-            if (!pnode->IsBlockOnlyConn() || pnode->fDisconnect) return;
+            if (!pnode->IsBlockOnlyConn() || pnode->IsTempIBDHelperConn() || pnode->fDisconnect) return;
             if (pnode->GetId() > youngest_peer.first) {
                 next_youngest_peer = youngest_peer;
                 youngest_peer.first = pnode->GetId();
@@ -6456,6 +6458,46 @@ void PeerManagerImpl::EvictExtraOutboundPeers(NodeClock::time_point now)
             }
             return false;
         });
+    }
+
+    // Manage temporary IBD block-relay helpers: tear them down cleanly once IBD
+    // exits, and rotate at most one persistently slow or silent temporary helper
+    // while IBD is active. Permanent peers are never rotated for speed.
+    const bool in_ibd{m_chainman.IsInitialBlockDownload()};
+    m_connman.SetIBDBlockRelayActive(in_ibd);
+    if (!in_ibd) {
+        m_connman.ForEachNode([&](CNode* pnode) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+            AssertLockHeld(::cs_main);
+            if (!pnode->IsTempIBDHelperConn() || pnode->fDisconnect) return;
+            CNodeState* node_state = State(pnode->GetId());
+            if (node_state == nullptr || node_state->vBlocksInFlight.empty()) {
+                LogDebug(BCLog::NET, "disconnecting temporary IBD helper peer=%d after IBD completion\n", pnode->GetId());
+                pnode->fDisconnect = true;
+            }
+        });
+    } else {
+        std::vector<node::PeerId> temp_helpers;
+        m_connman.ForEachNode([&](CNode* pnode) {
+            if (pnode->IsTempIBDHelperConn() && !pnode->fDisconnect) {
+                temp_helpers.push_back(pnode->GetId());
+            }
+        });
+        if (!temp_helpers.empty()) {
+            const auto current_us{GetTime<std::chrono::microseconds>()};
+            if (const auto slow_id{m_block_download_scheduler.SelectSlowTempPeerToRotate(temp_helpers, current_us)}) {
+                // SelectSlowTempPeerToRotate() already drains busy helpers before returning
+                // them (or allows disconnect once the drain grace period expires on a wedged peer).
+                m_connman.ForNode(*slow_id, [&](CNode* pnode) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+                    AssertLockHeld(::cs_main);
+                    if (pnode->IsTempIBDHelperConn()) {
+                        LogDebug(BCLog::NET, "rotating slow temporary IBD helper peer=%d\n", pnode->GetId());
+                        pnode->fDisconnect = true;
+                        return true;
+                    }
+                    return false;
+                });
+            }
+        }
     }
 
     // Check whether we have too many outbound-full-relay peers
