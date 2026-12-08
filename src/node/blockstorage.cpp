@@ -8,6 +8,7 @@
 #include <chain.h>
 #include <consensus/params.h>
 #include <consensus/validation.h>
+#include <crypto/common.h>
 #include <crypto/hex_base.h>
 #include <dbwrapper.h>
 #include <flatfile.h>
@@ -43,6 +44,13 @@
 #include <validation.h>
 
 #include <algorithm>
+#include <array>
+#include <cstring>
+#include <cerrno>
+#ifndef WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <cerrno>
 #include <compare>
 #include <cstddef>
@@ -834,6 +842,7 @@ bool BlockManager::CheckBlockDataAvailability(const CBlockIndex& upper_block, co
 // works correctly.
 void BlockManager::CleanupBlockRevFiles() const
 {
+    m_block_fd_cache.Clear();
     std::map<std::string, fs::path> mapBlockFiles;
 
     // Glob all blk?????.dat and rev?????.dat files from the blocks directory.
@@ -922,8 +931,10 @@ bool BlockManager::ReadBlockUndo(CBlockUndo& blockundo, const FlatFilePos& pos, 
 void BlockManager::QueueFileTrim(const FlatFileSeq& seq, const FlatFilePos& end)
 {
     AssertLockHeld(::cs_main);
-    const char* const kind{&seq == &m_block_file_seq ? "block" : "undo"};
-    m_effects.Enqueue([&seq, end, kind]() -> bool {
+    const bool is_block_seq{&seq == &m_block_file_seq};
+    const char* const kind{is_block_seq ? "block" : "undo"};
+    m_effects.Enqueue([this, &seq, end, kind, is_block_seq]() -> bool {
+        if (is_block_seq) m_block_fd_cache.Evict(end.nFile);
         // A failed trim leaves pre-allocated bytes in the file and nothing else: its data and its sync are untouched.
         try {
             if (!seq.Truncate(end)) LogWarning("Failed to trim %s file %05i", kind, end.nFile);
@@ -995,6 +1006,7 @@ void BlockManager::UnlinkPrunedFiles(const std::set<int>& setFilesToPrune) const
     AssertFileWorkOffMain();
     std::error_code ec;
     for (std::set<int>::iterator it = setFilesToPrune.begin(); it != setFilesToPrune.end(); ++it) {
+        m_block_fd_cache.Evict(*it);
         FlatFilePos pos(*it, 0);
         const bool removed_blockfile{fs::remove(m_block_file_seq.FileName(pos), ec)};
         const bool removed_undofile{fs::remove(m_undo_file_seq.FileName(pos), ec)};
@@ -1349,9 +1361,110 @@ BlockManager::ReadRawBlockResult BlockManager::ReadRawBlock(const FlatFilePos& p
     return data;
 }
 
+#ifndef WIN32
+namespace {
+
+bool PReadExact(int fd, std::span<std::byte> dst, uint64_t offset) noexcept
+{
+    size_t done{0};
+    while (done < dst.size()) {
+        const ssize_t n{::pread(fd, dst.data() + done, dst.size() - done, static_cast<off_t>(offset + done))};
+        if (n > 0) {
+            done += static_cast<size_t>(n);
+        } else if (n == 0) {
+            return false;
+        } else if (errno != EINTR) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+#endif
+
+BlockManager::ReadOnlyBlockFileCache::FdHandle BlockManager::ReadOnlyBlockFileCache::Get(int file_num, const fs::path& path)
+{
+#ifndef WIN32
+    {
+        LOCK(m_mutex);
+        for (size_t i = 0; i < m_entries.size(); ++i) {
+            if (m_entries[i].first == file_num) {
+                auto handle = m_entries[i].second;
+                if (i != 0) {
+                    auto entry = std::move(m_entries[i]);
+                    m_entries.erase(m_entries.begin() + static_cast<ptrdiff_t>(i));
+                    m_entries.insert(m_entries.begin(), std::move(entry));
+                }
+                return handle;
+            }
+        }
+    }
+
+    int flags{O_RDONLY};
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int fd{::open(path.c_str(), flags)};
+    if (fd < 0) return nullptr;
+
+    FdHandle handle{new int(fd), [](int* p) {
+        if (*p >= 0) ::close(*p);
+        delete p;
+    }};
+
+    FdHandle evicted;
+    {
+        LOCK(m_mutex);
+        for (size_t i = 0; i < m_entries.size(); ++i) {
+            if (m_entries[i].first == file_num) {
+                // Another reader opened the same file concurrently; keep theirs and close ours outside the lock.
+                evicted = std::move(handle);
+                return m_entries[i].second;
+            }
+        }
+        m_entries.insert(m_entries.begin(), {file_num, handle});
+        if (m_entries.size() > MAX_CACHED_FDS) {
+            evicted = std::move(m_entries.back().second);
+            m_entries.pop_back();
+        }
+    }
+    return handle;
+#else
+    (void)file_num;
+    (void)path;
+    return nullptr;
+#endif
+}
+
+void BlockManager::ReadOnlyBlockFileCache::Evict(int file_num)
+{
+    FdHandle evicted;
+    {
+        LOCK(m_mutex);
+        for (auto it = m_entries.begin(); it != m_entries.end(); ++it) {
+            if (it->first == file_num) {
+                evicted = std::move(it->second);
+                m_entries.erase(it);
+                break;
+            }
+        }
+    }
+}
+
+void BlockManager::ReadOnlyBlockFileCache::Clear()
+{
+    std::vector<std::pair<int, FdHandle>> old;
+    {
+        LOCK(m_mutex);
+        old.swap(m_entries);
+    }
+}
+
 util::Expected<void, ReadRawError> BlockManager::ReadRawBlockInto(const FlatFilePos& pos, std::optional<std::pair<size_t, size_t>> block_part,
                                                                   const std::function<std::span<std::byte>(size_t)>& buffer_for) const
 {
+    AssertFileWorkOffMain();
     if (pos.nPos < STORAGE_HEADER_BYTES) {
         // If nPos is less than STORAGE_HEADER_BYTES, we can't read the header that precedes the block data
         // This would cause an unsigned integer underflow when trying to position the file cursor
@@ -1359,6 +1472,58 @@ util::Expected<void, ReadRawError> BlockManager::ReadRawBlockInto(const FlatFile
         LogError("Failed for %s while reading raw block storage header", pos.ToString());
         return util::Unexpected{ReadRawError::IO};
     }
+
+#ifndef WIN32
+    const auto fd_handle{m_block_fd_cache.Get(pos.nFile, m_block_file_seq.FileName(pos))};
+    if (!fd_handle) {
+        LogError("OpenBlockFile failed for %s while reading raw block", pos.ToString());
+        return util::Unexpected{ReadRawError::IO};
+    }
+
+    const uint64_t header_off{pos.nPos - STORAGE_HEADER_BYTES};
+    std::array<std::byte, STORAGE_HEADER_BYTES> hdr{};
+    if (!PReadExact(*fd_handle, hdr, header_off)) {
+        m_block_fd_cache.Evict(pos.nFile);
+        LogError("Read from block file failed for %s while reading raw block", pos.ToString());
+        return util::Unexpected{ReadRawError::IO};
+    }
+    m_obfuscation(hdr, header_off);
+
+    MessageStartChars blk_start;
+    std::memcpy(blk_start.data(), hdr.data(), blk_start.size());
+    unsigned int blk_size{ReadLE32(hdr.data() + blk_start.size())};
+
+    if (blk_start != GetParams().MessageStart()) {
+        LogError("Block magic mismatch for %s: %s versus expected %s while reading raw block",
+            pos.ToString(), HexStr(blk_start), HexStr(GetParams().MessageStart()));
+        return util::Unexpected{ReadRawError::IO};
+    }
+
+    if (blk_size > MAX_SIZE) {
+        LogError("Block data is larger than maximum deserialization size for %s: %s versus %s while reading raw block",
+            pos.ToString(), blk_size, MAX_SIZE);
+        return util::Unexpected{ReadRawError::IO};
+    }
+
+    uint64_t data_off{pos.nPos};
+    if (block_part) {
+        const auto [offset, size]{*block_part};
+        if (size == 0 || SaturatingAdd(offset, size) > blk_size) {
+            return util::Unexpected{ReadRawError::BadPartRange}; // Avoid logging - offset/size come from untrusted REST input
+        }
+        data_off += offset;
+        blk_size = size;
+    }
+
+    std::span<std::byte> dest{buffer_for(blk_size)};
+    if (!PReadExact(*fd_handle, dest, data_off)) {
+        m_block_fd_cache.Evict(pos.nFile);
+        LogError("Read from block file failed for %s while reading raw block", pos.ToString());
+        return util::Unexpected{ReadRawError::IO};
+    }
+    m_obfuscation(dest, data_off);
+    return {};
+#else
     AutoFile filein{OpenBlockFile({pos.nFile, pos.nPos - STORAGE_HEADER_BYTES}, /*fReadOnly=*/true)};
     if (filein.IsNull()) {
         LogError("OpenBlockFile failed for %s while reading raw block", pos.ToString());
@@ -1398,6 +1563,7 @@ util::Expected<void, ReadRawError> BlockManager::ReadRawBlockInto(const FlatFile
         LogError("Read from block file failed: %s for %s while reading raw block", e.what(), pos.ToString());
         return util::Unexpected{ReadRawError::IO};
     }
+#endif
 }
 
 FlatFilePos BlockManager::AllocateBlockPos(const CBlock& block, int nHeight)
@@ -1528,6 +1694,7 @@ BlockManager::~BlockManager()
     m_effects.Stop();
     // Runs what is still queued, on this thread as well.
     m_block_io.Stop();
+    m_block_fd_cache.Clear();
 }
 
 BlockManager::BlockManager(const util::SignalInterrupt& interrupt, Options opts)

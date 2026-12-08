@@ -362,9 +362,23 @@ private:
     const FlatFileSeq m_block_file_seq;
     const FlatFileSeq m_undo_file_seq;
 
-    //! Read a block's bytes (or the part of them) into the buffer `buffer_for` returns for their number.
-    util::Expected<void, ReadRawError> ReadRawBlockInto(const FlatFilePos& pos, std::optional<std::pair<size_t, size_t>> block_part,
-                                                        const std::function<std::span<std::byte>(size_t)>& buffer_for) const;
+    /** Small thread-safe LRU cache of read-only blk*.dat file descriptors for concurrent pread(). */
+    class ReadOnlyBlockFileCache
+    {
+    public:
+        static constexpr size_t MAX_CACHED_FDS{16};
+        using FdHandle = std::shared_ptr<int>;
+
+        ~ReadOnlyBlockFileCache() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex) { Clear(); }
+        FdHandle Get(int file_num, const fs::path& path) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+        void Evict(int file_num) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+        void Clear() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+    private:
+        Mutex m_mutex;
+        std::vector<std::pair<int, FdHandle>> m_entries GUARDED_BY(m_mutex);
+    };
+    mutable ReadOnlyBlockFileCache m_block_fd_cache;
 
     //! Blocks whose undo write is claimed (ClaimUndoPos()) and not yet settled (UndoWriteSettled()), with the
     //! position in the block's undo file its undo data goes to (as OnUndoWritten() records it).
@@ -777,6 +791,9 @@ public:
     }
     //! The other half of ReadBlock(): parse and check the block read from `pos`.
     bool ParseBlock(CBlock& block, std::span<const std::byte> block_data, const FlatFilePos& pos, const std::optional<uint256>& expected_hash) const;
+    //! Read a block's raw serialized bytes (or a sub-range) directly into the buffer returned by `buffer_for`.
+    util::Expected<void, ReadRawError> ReadRawBlockInto(const FlatFilePos& pos, std::optional<std::pair<size_t, size_t>> block_part,
+                                                        const std::function<std::span<std::byte>(size_t)>& buffer_for) const;
     ReadRawBlockResult ReadRawBlock(const FlatFilePos& pos, std::optional<std::pair<size_t, size_t>> block_part = std::nullopt) const;
 
     bool ReadBlockUndo(CBlockUndo& blockundo, const CBlockIndex& index) const;

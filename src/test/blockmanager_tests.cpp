@@ -634,4 +634,53 @@ BOOST_FIXTURE_TEST_CASE(blockmanager_left_file_synced_by_the_index_batch, LeftBl
     blockman.CommitBlockIndexBatch(batch);
 }
 
+BOOST_AUTO_TEST_CASE(blockmanager_readonly_fd_cache)
+{
+    KernelNotifications notifications{Assert(m_node.shutdown_request), m_node.exit_status, *Assert(m_node.warnings)};
+    node::BlockManager::Options blockman_opts{
+        .chainparams = Params(),
+        .use_xor = true,
+        .blocks_dir = m_args.GetBlocksDirPath(),
+        .notifications = notifications,
+        .block_tree_db_params = DBParams{
+            .path = m_args.GetDataDirNet() / "blocks" / "index",
+            .cache_bytes = 0,
+        },
+    };
+    BlockManager blockman{*Assert(m_node.shutdown_signal), blockman_opts};
+
+    CMutableTransaction tx;
+    tx.vin.emplace_back();
+    tx.vout.emplace_back(42, CScript() << OP_TRUE);
+    CBlock block;
+    block.nVersion = 7;
+    block.vtx.push_back(MakeTransactionRef(std::move(tx)));
+
+    DataStream expected;
+    expected << TX_WITH_WITNESS(block);
+
+    FlatFilePos pos;
+    {
+        LOCK(::cs_main);
+        pos = blockman.WriteBlock(block, /*nHeight=*/1);
+    }
+    BOOST_REQUIRE(!pos.IsNull());
+
+    // Repeated raw reads (exercising cache miss then cache hit) and partial reads must match obfuscated data.
+    for (int i = 0; i < 3; ++i) {
+        const auto raw{blockman.ReadRawBlock(pos)};
+        BOOST_REQUIRE(raw);
+        BOOST_CHECK(std::equal(raw->begin(), raw->end(), expected.begin(), expected.end()));
+    }
+    const auto part{blockman.ReadRawBlock(pos, std::pair<size_t, size_t>{11, 29})};
+    BOOST_REQUIRE(part);
+    BOOST_CHECK(std::equal(part->begin(), part->end(), expected.begin() + 11, expected.begin() + 40));
+
+    // UnlinkPrunedFiles must evict the cached read-only fd so subsequent reads fail immediately.
+    blockman.UnlinkPrunedFiles({pos.nFile});
+    const auto after_unlink{blockman.ReadRawBlock(pos)};
+    BOOST_REQUIRE(!after_unlink);
+    BOOST_CHECK(after_unlink.error() == node::ReadRawError::IO);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
