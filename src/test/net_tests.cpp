@@ -1855,7 +1855,8 @@ BOOST_AUTO_TEST_CASE(default_outbound_receive_buffer_scaling)
         // Fewer outbound slots allow a proportionally larger per-peer buffer within the same RAM share.
         BOOST_CHECK_GT(DefaultOutboundReceiveBufferSize(uint64_t{16} << 30, 10),
                        DefaultOutboundReceiveBufferSize(uint64_t{16} << 30, SLOTS));
-        BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{64} << 30, SLOTS), size_t{64} << 20);
+        BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{64} << 30, SLOTS), ((uint64_t{64} << 30) / 32) / SLOTS);
+        BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{256} << 30, SLOTS), ((uint64_t{256} << 30) / 32) / SLOTS);
     } else {
         BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{64} << 30, SLOTS), BASE);
     }

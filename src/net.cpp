@@ -398,14 +398,14 @@ bool CConnman::CheckIncomingNonce(uint64_t nonce)
 size_t DefaultOutboundReceiveBufferSize(std::optional<uint64_t> total_ram_bytes, size_t max_outbound_slots)
 {
     constexpr size_t BASE{DEFAULT_MAXRECEIVEBUFFER * 1000};
-    constexpr size_t MAX_OUTBOUND_RECV_BUFFER{64_MiB};
     if constexpr (sizeof(size_t) < 8) return BASE;
     if (!total_ram_bytes || max_outbound_slots == 0) return BASE;
     // Budget at most 1/32 (~3.1%) of host RAM across all outbound peers' receive
     // flood buffers, scaling continuously with host memory and outbound slot count
-    // rather than jumping at arbitrary RAM thresholds.
+    // without an arbitrary fixed ceiling so high-RAM 10G/100G hosts keep full BDP
+    // headroom while aggregate outbound buffering stays strictly <= 3.1% of RAM.
     const uint64_t per_peer{(*total_ram_bytes / 32) / max_outbound_slots};
-    return static_cast<size_t>(std::clamp<uint64_t>(per_peer, BASE, MAX_OUTBOUND_RECV_BUFFER));
+    return static_cast<size_t>(std::max<uint64_t>(per_peer, BASE));
 }
 
 CNode* CConnman::ConnectNode(CAddress addrConnect,
