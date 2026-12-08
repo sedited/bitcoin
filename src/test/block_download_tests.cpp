@@ -49,9 +49,27 @@ BOOST_AUTO_TEST_CASE(config_for_node)
     const auto high_node = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false);
     BOOST_CHECK_EQUAL(high_node.window_blocks, 4096);
     BOOST_CHECK_EQUAL(high_node.max_ahead_bytes, 2048_MiB);
-    BOOST_CHECK_EQUAL(high_node.max_global_inflight_bytes, 512_MiB);
-    BOOST_CHECK_EQUAL(high_node.max_peer_inflight_bytes, 256_MiB);
+    BOOST_CHECK_EQUAL(high_node.max_global_inflight_bytes, 1024_MiB);
+    BOOST_CHECK_EQUAL(high_node.max_peer_inflight_bytes, 512_MiB);
     BOOST_CHECK_EQUAL(high_node.max_peer_inflight_blocks, 512);
+
+    const auto server_node = BlockDownloadConfig::ForNode(4096_MiB, /*pruned=*/false);
+    BOOST_CHECK_EQUAL(server_node.max_global_inflight_bytes, 4096_MiB);
+    BOOST_CHECK_EQUAL(server_node.max_peer_inflight_bytes, 2048_MiB);
+
+    // Lone fast download peer gets the full global in-flight budget; adding a second
+    // download peer restores the per-peer half-global cap.
+    BlockDownloadScheduler sched{high_node};
+    std::chrono::microseconds now{100s};
+    sched.AddPeer(1, /*is_temp_ibd_helper=*/false, now);
+    sched.UpdatePeerRtt(1, 10ms);
+    sched.UpdatePeerChain(1, 5000);
+    sched.RecordBlockRequested(1, 1, now, 2_MiB);
+    sched.OnBlockReceived(1, 1, 2_MiB, now + 10ms + 2ms, /*stored=*/true); // ~1 GB/s
+    BOOST_CHECK_EQUAL(sched.ComputePeerByteBudget(1), 1024_MiB);
+    sched.AddPeer(2, /*is_temp_ibd_helper=*/false, now);
+    sched.UpdatePeerChain(2, 5000);
+    BOOST_CHECK_EQUAL(sched.ComputePeerByteBudget(1), 512_MiB);
 }
 
 BOOST_AUTO_TEST_CASE(ramp_up_and_slow_down)

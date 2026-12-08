@@ -38,11 +38,14 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool 
     }
 
     const uint64_t cache_ref{block_cache_bytes == 0 ? uint64_t{64_MiB} : static_cast<uint64_t>(block_cache_bytes)};
-    cfg.max_global_inflight_bytes = std::clamp<uint64_t>(cache_ref, 32_MiB, 512_MiB);
+    // Scale global in-flight bytes directly from the explicit BlockCache budget without a
+    // fixed 512 MiB ceiling: bytes in flight consume no RAM until arrival, slow peers only
+    // request their BDP (bps * pipeline), and arrival memory stays bounded by -blockcache
+    // and max_ahead_bytes.
+    cfg.max_global_inflight_bytes = std::max<uint64_t>(32_MiB, cache_ref);
     // Size the per-peer byte cap relative to the global in-flight budget (half of global,
     // floor 32 MiB) and the per-peer block cap to 1/8 of the window so no single peer
-    // starves the pool while fast peers on high-RAM / 10 Gbps hosts scale up to 256 MiB
-    // and 512 blocks rather than hitting an arbitrary 64 MiB / 128-block ceiling.
+    // starves a multi-peer pool while high-RAM 10G/100G hosts scale with -blockcache.
     cfg.max_peer_inflight_bytes = std::min(cfg.max_global_inflight_bytes,
                                            std::max<uint64_t>(32_MiB, cfg.max_global_inflight_bytes / 2));
     cfg.max_peer_inflight_blocks = std::clamp<int>(cfg.window_blocks / 8, 128, 512);
@@ -546,13 +549,25 @@ uint64_t BlockDownloadScheduler::ComputePeerByteBudget(PeerId id) const
     if (it == m_peers.end()) return 0;
     const PeerState& peer = it->second;
     const uint64_t est_block = static_cast<uint64_t>(std::max(m_avg_block_bytes, MIN_EST_BLOCK_BYTES));
-    if (peer.samples == 0) return std::max(est_block, m_config.max_peer_inflight_bytes);
+    int active_download_peers = 0;
+    for (const auto& [peer_id, p] : m_peers) {
+        if (p.can_serve_blocks && !p.draining_for_rotation && p.best_height > m_tip_height) {
+            ++active_download_peers;
+        }
+    }
+    // Allow a lone download peer (e.g. single 10G/100G LAN sync) to use the full global
+    // in-flight budget unless the caller configured an explicit tighter per-peer ceiling.
+    const uint64_t peer_cap = (active_download_peers <= 1 &&
+                               m_config.max_peer_inflight_bytes >= m_config.max_global_inflight_bytes / 2)
+        ? m_config.max_global_inflight_bytes
+        : m_config.max_peer_inflight_bytes;
+    if (peer.samples == 0) return std::max(est_block, peer_cap);
 
     const auto pipeline = std::max(m_config.target_pipeline_time, peer.rtt * 2);
     const double bps = PeerBandwidthBps(peer);
     const double target_bytes = bps * (static_cast<double>(pipeline.count()) / 1'000'000.0) + static_cast<double>(est_block);
-    const uint64_t clamped = static_cast<uint64_t>(std::min<double>(target_bytes, static_cast<double>(m_config.max_peer_inflight_bytes)));
-    return std::clamp<uint64_t>(clamped, est_block, m_config.max_peer_inflight_bytes);
+    const uint64_t clamped = static_cast<uint64_t>(std::min<double>(target_bytes, static_cast<double>(peer_cap)));
+    return std::clamp<uint64_t>(clamped, est_block, peer_cap);
 }
 
 void BlockDownloadScheduler::ComputeDrainRates(double& drain_bps, double& drain_blocks_ps, double& best_peer_bps, int& known_fast_peers, std::chrono::microseconds& max_fast_rtt, std::chrono::microseconds& min_rtt) const
