@@ -8,6 +8,7 @@
 #include <compat/compat.h>
 #include <util/time.h>
 
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -304,6 +305,41 @@ private:
      * Close `m_socket` if it is not `INVALID_SOCKET`.
      */
     void Close();
+};
+
+/**
+ * Cross-thread wakeup handle compatible with `Sock::WaitMany()`.
+ *
+ * Wraps a connected non-blocking socket pair (`socketpair(AF_UNIX)` on POSIX,
+ * loopback TCP on Windows) with lock-free coalesced `Wake()` and `Drain()`.
+ * `ReadSock()` can be inserted directly into `Sock::EventsPerSock` with
+ * `Sock::RecvEvent`.
+ */
+class SockWakeup
+{
+public:
+    SockWakeup();
+    ~SockWakeup() = default;
+
+    SockWakeup(const SockWakeup&) = delete;
+    SockWakeup& operator=(const SockWakeup&) = delete;
+
+    /** Whether the wakeup socket pair initialized successfully. */
+    bool IsValid() const noexcept { return m_read_sock != nullptr && m_write_sock != nullptr; }
+
+    /** Readable end for registration in `Sock::WaitMany()` with `Sock::RecvEvent`. */
+    const std::shared_ptr<const Sock>& ReadSock() const noexcept { return m_read_sock; }
+
+    /** Wake a thread waiting on `ReadSock()`. Safe to call concurrently from any thread. */
+    void Wake() noexcept;
+
+    /** Consume a pending wakeup signal. Must be called only by the waiting thread. */
+    void Drain() noexcept;
+
+private:
+    std::shared_ptr<const Sock> m_read_sock;
+    std::unique_ptr<Sock> m_write_sock;
+    std::atomic<bool> m_pending{false};
 };
 
 /** Return readable error string for a network error code */

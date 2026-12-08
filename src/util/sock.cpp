@@ -433,6 +433,74 @@ bool Sock::operator==(SOCKET s) const
     return m_socket == s;
 };
 
+SockWakeup::SockWakeup()
+{
+#ifndef WIN32
+    int fds[2]{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return;
+    for (int fd : fds) {
+        const int flags{::fcntl(fd, F_GETFD, 0)};
+        if (flags >= 0) (void)::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+    auto read_sock = std::make_shared<Sock>(static_cast<SOCKET>(fds[0]));
+    auto write_sock = std::make_unique<Sock>(static_cast<SOCKET>(fds[1]));
+    if (!read_sock->SetNonBlocking() || !write_sock->SetNonBlocking()) return;
+    m_read_sock = std::move(read_sock);
+    m_write_sock = std::move(write_sock);
+#else
+    const SOCKET listen_fd{::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+    if (listen_fd == INVALID_SOCKET) return;
+    Sock listener{listen_fd};
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t addr_len{sizeof(addr)};
+    if (listener.Bind(reinterpret_cast<const sockaddr*>(&addr), addr_len) != 0) return;
+    if (listener.Listen(1) != 0) return;
+    if (listener.GetSockName(reinterpret_cast<sockaddr*>(&addr), &addr_len) != 0) return;
+    const SOCKET write_fd{::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+    if (write_fd == INVALID_SOCKET) return;
+    auto write_sock = std::make_unique<Sock>(write_fd);
+    if (write_sock->Connect(reinterpret_cast<const sockaddr*>(&addr), addr_len) != 0) return;
+    auto accepted = listener.Accept(nullptr, nullptr);
+    if (!accepted) return;
+    const int on{1};
+    (void)accepted->SetSockOpt(IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    (void)write_sock->SetSockOpt(IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    if (!accepted->SetNonBlocking() || !write_sock->SetNonBlocking()) return;
+    m_read_sock = std::shared_ptr<const Sock>(std::move(accepted));
+    m_write_sock = std::move(write_sock);
+#endif
+}
+
+void SockWakeup::Wake() noexcept
+{
+    if (!m_write_sock) return;
+    if (!m_pending.exchange(true, std::memory_order_seq_cst)) {
+        const uint8_t byte{1};
+        ssize_t ret{0};
+        do {
+            ret = m_write_sock->Send(&byte, 1, MSG_NOSIGNAL);
+        } while (ret < 0 && WSAGetLastError() == WSAEINTR);
+        if (ret <= 0) {
+            m_pending.store(false, std::memory_order_seq_cst);
+        }
+    }
+}
+
+void SockWakeup::Drain() noexcept
+{
+    if (!m_read_sock) return;
+    uint8_t byte{0};
+    ssize_t ret{0};
+    do {
+        ret = m_read_sock->Recv(&byte, 1, MSG_DONTWAIT);
+    } while (ret < 0 && WSAGetLastError() == WSAEINTR);
+    if (ret == 1) {
+        m_pending.store(false, std::memory_order_seq_cst);
+    }
+}
+
 std::string NetworkErrorString(int err)
 {
 #if defined(WIN32)

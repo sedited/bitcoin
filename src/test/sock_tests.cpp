@@ -212,4 +212,65 @@ BOOST_AUTO_TEST_CASE(recv_until_terminator_limit)
     receiver.join();
 }
 
+BOOST_AUTO_TEST_CASE(sock_wakeup_latency_and_coalescing)
+{
+    SockWakeup wakeup;
+    BOOST_REQUIRE(wakeup.IsValid());
+    BOOST_REQUIRE(wakeup.ReadSock() != nullptr);
+
+    // Initially idle: immediate WaitMany reports no readiness.
+    {
+        Sock::EventsPerSock events;
+        events.emplace(wakeup.ReadSock(), Sock::Events{Sock::RecvEvent});
+        BOOST_REQUIRE(wakeup.ReadSock()->WaitMany(0ms, events));
+        BOOST_CHECK_EQUAL(events.at(wakeup.ReadSock()).occurred, 0);
+    }
+
+    // Cross-thread Wake() unblocks WaitMany() well before a long timeout.
+    std::atomic<bool> woke{false};
+    std::thread waiter([&] {
+        Sock::EventsPerSock events;
+        events.emplace(wakeup.ReadSock(), Sock::Events{Sock::RecvEvent});
+        if (wakeup.ReadSock()->WaitMany(10s, events) &&
+            (events.at(wakeup.ReadSock()).occurred & Sock::RecvEvent) != 0) {
+            wakeup.Drain();
+            woke.store(true);
+        }
+    });
+    std::this_thread::sleep_for(20ms);
+    const auto wake_start{SteadyClock::now()};
+    wakeup.Wake();
+    waiter.join();
+    BOOST_CHECK(woke.load());
+    BOOST_CHECK(SteadyClock::now() - wake_start < 1s);
+
+    // Repeated Wake() calls coalesce to a single Drain() and re-arm cleanly.
+    for (int i = 0; i < 64; ++i) {
+        wakeup.Wake();
+    }
+    {
+        Sock::EventsPerSock events;
+        events.emplace(wakeup.ReadSock(), Sock::Events{Sock::RecvEvent});
+        BOOST_REQUIRE(wakeup.ReadSock()->WaitMany(1s, events));
+        BOOST_CHECK((events.at(wakeup.ReadSock()).occurred & Sock::RecvEvent) != 0);
+    }
+    wakeup.Drain();
+    {
+        Sock::EventsPerSock events;
+        events.emplace(wakeup.ReadSock(), Sock::Events{Sock::RecvEvent});
+        BOOST_REQUIRE(wakeup.ReadSock()->WaitMany(0ms, events));
+        BOOST_CHECK_EQUAL(events.at(wakeup.ReadSock()).occurred, 0);
+    }
+
+    // A subsequent Wake() after Drain() wakes immediately again.
+    wakeup.Wake();
+    {
+        Sock::EventsPerSock events;
+        events.emplace(wakeup.ReadSock(), Sock::Events{Sock::RecvEvent});
+        BOOST_REQUIRE(wakeup.ReadSock()->WaitMany(1s, events));
+        BOOST_CHECK((events.at(wakeup.ReadSock()).occurred & Sock::RecvEvent) != 0);
+    }
+    wakeup.Drain();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
