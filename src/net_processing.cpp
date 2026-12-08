@@ -30,6 +30,7 @@
 #include <netaddress.h>
 #include <netbase.h>
 #include <netmessagemaker.h>
+#include <node/block_download.h>
 #include <node/blockstorage.h>
 #include <node/connection_types.h>
 #include <node/message_tip_rule.h>
@@ -136,13 +137,9 @@ static const unsigned int MAX_LOCATOR_SZ = 101;
 static const unsigned int MAX_INV_SZ = 50000;
 /** Limit to avoid sending big packets. Not used in processing incoming GETDATA for compatibility */
 static const unsigned int MAX_GETDATA_SZ = 1000;
-/** The most blocks requested at any given time from a single peer. In initial block download a peer is
- *  asked for one more than it delivers in BLOCK_DOWNLOAD_QUEUE_TIME, up to this (CNodeState::BlocksToAskFor()). */
+/** The most blocks requested at any given time from a single peer outside initial block download
+ *  (in IBD, node::BlockDownloadScheduler sizes per-peer concurrency by bytes and delivery rate). */
 static const int MAX_BLOCKS_IN_TRANSIT_PER_PEER = 16;
-/** In initial block download a peer has at most one block outstanding beyond those it delivers in this time,
- *  going by the blocks it sent so far: the blocks asked of a peer are the lowest not yet asked for, and every
- *  block downloaded above them waits for them. */
-static constexpr auto BLOCK_DOWNLOAD_QUEUE_TIME{2s};
 /** Default time during which a peer must stall block download progress before being disconnected.
  * the actual timeout is increased temporarily if peers are disconnected for hitting the timeout */
 static constexpr auto BLOCK_STALLING_TIMEOUT_DEFAULT{2s};
@@ -229,6 +226,8 @@ struct QueuedBlock {
      *  peer. The direct fetch after a headers message and the compact block path count every request of the
      *  peer, this one among them: they ask near the tip, where nothing is handed off. */
     bool with_pool{false};
+    /** True when requested as a speculative duplicate hedge while another peer already owns the block. */
+    bool is_hedged{false};
 };
 
 /** The first of a peer's requested blocks that the peer is still to send: the one its download timeout is for. */
@@ -489,20 +488,6 @@ struct CNodeState {
     std::list<QueuedBlock> vBlocksInFlight;
     //! When the first entry in vBlocksInFlight started downloading. Don't care when vBlocksInFlight is empty.
     std::chrono::microseconds m_downloading_since{0us};
-    //! How long the peer took for a block of late, smoothed, or 0 before its first block.
-    std::chrono::microseconds m_block_delivery_time{0us};
-    //! When the block the peer is sending started: the arrival of the block before it, or its request if the
-    //! peer had no block to send then.
-    std::chrono::microseconds m_block_delivery_since{0us};
-    //! The block started at its request: its time includes the request's round trip, which a block sent behind
-    //! another does not wait for.
-    bool m_block_delivery_from_request{false};
-    //! The blocks to have outstanding with the peer at a time in initial block download.
-    int BlocksToAskFor() const
-    {
-        if (m_block_delivery_time == 0us) return 1;
-        return static_cast<int>(std::min<int64_t>(MAX_BLOCKS_IN_TRANSIT_PER_PEER, 1 + std::chrono::microseconds{BLOCK_DOWNLOAD_QUEUE_TIME} / m_block_delivery_time));
-    }
     //! Time before which block requests should not be sent to this peer.
     std::chrono::microseconds m_block_download_paused_until{0us};
     //! Whether we consider this a preferred download peer.
@@ -1060,7 +1045,7 @@ private:
      * Returns false, still setting pit, if the block was already in flight from the same peer
      * pit will only be valid as long as the same cs_main lock is being held
      */
-    bool BlockRequested(NodeId nodeid, const CBlockIndex& block, std::list<QueuedBlock>::iterator** pit = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool BlockRequested(NodeId nodeid, const CBlockIndex& block, std::list<QueuedBlock>::iterator** pit = nullptr, bool hedged = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     bool TipMayBeStale() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
@@ -1104,6 +1089,21 @@ private:
     /* Multimap used to preserve insertion order */
     typedef std::multimap<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator>> BlockDownloadMap;
     BlockDownloadMap mapBlocksInFlight GUARDED_BY(cs_main);
+
+    /** Active-chain IBD block download scheduler and cached height-to-index window. */
+    node::BlockDownloadScheduler m_block_download_scheduler GUARDED_BY(cs_main);
+    const CBlockIndex* m_ibd_sched_tip GUARDED_BY(cs_main){nullptr};
+    const CBlockIndex* m_ibd_window_header GUARDED_BY(cs_main){nullptr};
+    int m_ibd_window_base GUARDED_BY(cs_main){0};
+    std::vector<const CBlockIndex*> m_ibd_window_index GUARDED_BY(cs_main);
+
+    bool IsInActiveDownloadWindow(const CBlockIndex* pindex) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool SyncBlockDownloadWindow(std::chrono::microseconds now) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool SelectIBDBlocksFromScheduler(const CNode& node, const Peer& peer, CNodeState& state,
+                                      std::chrono::microseconds now,
+                                      std::vector<const CBlockIndex*>& vBlocks,
+                                      std::vector<const CBlockIndex*>& vHedgedBlocks,
+                                      NodeId& nodeStaller) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** When our tip was last updated. */
     std::atomic<std::chrono::seconds> m_last_tip_update{0s};
@@ -1486,6 +1486,7 @@ void PeerManagerImpl::RemoveBlockRequest(const uint256& hash, std::optional<Node
         }
 
         CNodeState& state = *Assert(State(node_id));
+        const CBlockIndex* const removed_pindex{list_it->pindex};
 
         if (FirstOnTheWire(state.vBlocksInFlight) == list_it) {
             // First block on the queue was received, update the start download time for the next one
@@ -1498,12 +1499,16 @@ void PeerManagerImpl::RemoveBlockRequest(const uint256& hash, std::optional<Node
             m_peers_downloading_from--;
         }
         state.m_stalling_since = 0us;
+        m_block_download_scheduler.SetPeerStalling(node_id, false);
+        if (IsInActiveDownloadWindow(removed_pindex)) {
+            m_block_download_scheduler.OnBlockRequestCancelled(node_id, removed_pindex->nHeight);
+        }
 
         range.first = mapBlocksInFlight.erase(range.first);
     }
 }
 
-bool PeerManagerImpl::BlockRequested(NodeId nodeid, const CBlockIndex& block, std::list<QueuedBlock>::iterator** pit)
+bool PeerManagerImpl::BlockRequested(NodeId nodeid, const CBlockIndex& block, std::list<QueuedBlock>::iterator** pit, bool hedged)
 {
     const uint256& hash{block.GetBlockHash()};
 
@@ -1529,7 +1534,7 @@ bool PeerManagerImpl::BlockRequested(NodeId nodeid, const CBlockIndex& block, st
     RemoveBlockRequest(hash, nodeid);
 
     std::list<QueuedBlock>::iterator it = state->vBlocksInFlight.insert(state->vBlocksInFlight.end(),
-            {&block, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&m_mempool) : nullptr)});
+            {&block, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&m_mempool) : nullptr), /*with_pool=*/false, /*is_hedged=*/hedged});
     if (state->vBlocksInFlight.size() == 1) {
         // We're starting a block download (batch) from this peer.
         m_peers_downloading_from++;
@@ -1540,9 +1545,185 @@ bool PeerManagerImpl::BlockRequested(NodeId nodeid, const CBlockIndex& block, st
         state->m_downloading_since = GetTime<std::chrono::microseconds>();
     }
     auto itInFlight = mapBlocksInFlight.insert(std::make_pair(hash, std::make_pair(nodeid, it)));
+    if (IsInActiveDownloadWindow(&block)) {
+        m_block_download_scheduler.RecordBlockRequested(nodeid, block.nHeight, GetTime<std::chrono::microseconds>());
+    }
     if (pit) {
         *pit = &itInFlight->second.second;
     }
+    return true;
+}
+
+bool PeerManagerImpl::IsInActiveDownloadWindow(const CBlockIndex* pindex) const
+{
+    AssertLockHeld(cs_main);
+    if (!pindex || !m_ibd_window_header || m_ibd_window_index.empty()) return false;
+    if (pindex->nHeight < m_ibd_window_base) return false;
+    const size_t offset{static_cast<size_t>(pindex->nHeight - m_ibd_window_base)};
+    return offset < m_ibd_window_index.size() && m_ibd_window_index[offset] == pindex;
+}
+
+bool PeerManagerImpl::SyncBlockDownloadWindow(std::chrono::microseconds now)
+{
+    AssertLockHeld(cs_main);
+    const CBlockIndex* const active_tip{m_chainman.ActiveTip()};
+    if (!active_tip) return false;
+
+    const CBlockIndex* const prev_window_header{m_ibd_window_header};
+    bool need_index_refresh{false};
+    if (m_ibd_sched_tip != active_tip) {
+        if (m_ibd_sched_tip && active_tip->nHeight > m_ibd_sched_tip->nHeight &&
+            active_tip->GetAncestor(m_ibd_sched_tip->nHeight) == m_ibd_sched_tip) {
+            m_block_download_scheduler.AdvanceTip(active_tip->nHeight, /*connected_bytes=*/0, now);
+        } else {
+            m_block_download_scheduler.ResetTip(active_tip->nHeight);
+        }
+        m_ibd_sched_tip = active_tip;
+        need_index_refresh = true;
+    }
+
+    const CBlockIndex* const best_header{m_chainman.m_best_header};
+    if (!best_header || best_header->nHeight <= active_tip->nHeight ||
+        best_header->nChainWork < m_chainman.MinimumChainWork()) {
+        if (m_ibd_window_header != nullptr) {
+            m_ibd_window_header = nullptr;
+            m_ibd_window_index.clear();
+            m_block_download_scheduler.ResetTip(active_tip->nHeight);
+        }
+        return false;
+    }
+
+    if (need_index_refresh || m_ibd_window_header != best_header || m_ibd_window_base != active_tip->nHeight + 1) {
+        if (best_header->GetAncestor(active_tip->nHeight) != active_tip) {
+            m_ibd_window_header = nullptr;
+            m_ibd_window_index.clear();
+            m_block_download_scheduler.ResetTip(active_tip->nHeight);
+            return false;
+        }
+        // If m_best_header switched to a competing chain (e.g. after a block was invalidated),
+        // reset scheduler slot state so stored/in-flight markers from the old fork are discarded.
+        if (prev_window_header &&
+            (best_header->nHeight < prev_window_header->nHeight ||
+             best_header->GetAncestor(prev_window_header->nHeight) != prev_window_header)) {
+            m_block_download_scheduler.ResetTip(active_tip->nHeight);
+        }
+        const int base{active_tip->nHeight + 1};
+        const int end_h{std::min(best_header->nHeight, active_tip->nHeight + m_block_download_scheduler.Config().window_blocks + 1)};
+        const int count{end_h - base + 1};
+        m_ibd_window_index.resize(count);
+        const CBlockIndex* walk{best_header->GetAncestor(end_h)};
+        for (int i = count - 1; i >= 0; --i) {
+            m_ibd_window_index[i] = walk;
+            walk = walk->pprev;
+        }
+        m_ibd_window_base = base;
+        m_ibd_window_header = best_header;
+    }
+    return !m_ibd_window_index.empty();
+}
+
+bool PeerManagerImpl::SelectIBDBlocksFromScheduler(
+    const CNode& node,
+    const Peer& peer,
+    CNodeState& state,
+    std::chrono::microseconds now,
+    std::vector<const CBlockIndex*>& vBlocks,
+    std::vector<const CBlockIndex*>& vHedgedBlocks,
+    NodeId& nodeStaller)
+{
+    AssertLockHeld(cs_main);
+    ProcessBlockAvailability(peer.m_id);
+
+    const CBlockIndex* const active_tip{m_chainman.ActiveTip()};
+    if (!active_tip || state.pindexBestKnownBlock == nullptr ||
+        state.pindexBestKnownBlock->nChainWork < active_tip->nChainWork ||
+        state.pindexBestKnownBlock->nChainWork < m_chainman.MinimumChainWork()) {
+        return true;
+    }
+
+    const CBlockIndex* const snap_base{m_chainman.CurrentChainstate().SnapshotBase()};
+    if (snap_base && m_chainman.CurrentChainstate().m_assumeutxo == Assumeutxo::UNVALIDATED &&
+        state.pindexBestKnownBlock->GetAncestor(snap_base->nHeight) != snap_base) {
+        LogDebug(BCLog::NET, "Not downloading blocks from peer=%d, which doesn't have the snapshot block in its best chain.\n", peer.m_id);
+        return true;
+    }
+
+    if (!SyncBlockDownloadWindow(now)) return false;
+
+    // Verify that the peer's best known block lies on the active best-header chain.
+    // Peers on forks fall back cleanly to FindNextBlocksToDownload().
+    const CBlockIndex* const peer_best{state.pindexBestKnownBlock};
+    int peer_best_height{0};
+    if (peer_best == m_ibd_window_header) {
+        peer_best_height = m_ibd_window_header->nHeight;
+    } else if (peer_best->nHeight > active_tip->nHeight &&
+               peer_best->nHeight <= m_ibd_window_header->nHeight &&
+               m_ibd_window_header->GetAncestor(peer_best->nHeight) == peer_best) {
+        peer_best_height = peer_best->nHeight;
+    } else if (peer_best->nHeight > m_ibd_window_header->nHeight &&
+               peer_best->GetAncestor(m_ibd_window_header->nHeight) == m_ibd_window_header) {
+        peer_best_height = m_ibd_window_header->nHeight;
+    } else {
+        return false;
+    }
+
+    if (state.pindexLastCommonBlock == nullptr ||
+        active_tip->nChainWork > state.pindexLastCommonBlock->nChainWork ||
+        peer_best->GetAncestor(state.pindexLastCommonBlock->nHeight) != state.pindexLastCommonBlock) {
+        state.pindexLastCommonBlock = active_tip;
+    }
+
+    const NodeClock::duration min_ping{node.m_min_ping_time.load()};
+    if (min_ping != NodeClock::duration::max()) {
+        m_block_download_scheduler.UpdatePeerRtt(peer.m_id, std::chrono::duration_cast<std::chrono::microseconds>(min_ping));
+    }
+
+    const int min_avail{IsLimitedPeer(peer)
+        ? std::max(0, peer_best->nHeight - static_cast<int>(NODE_NETWORK_LIMITED_MIN_BLOCKS) + 3)
+        : 0};
+    m_block_download_scheduler.UpdatePeerChain(peer.m_id, peer_best_height, CanServeBlocks(peer), min_avail);
+
+    // Cap peer_best_height before any invalid tree entry or SegWit block unsupported by this peer.
+    const bool can_witness{CanServeWitnesses(peer)};
+    int effective_best_height{peer_best_height};
+    const int check_end{std::min(peer_best_height, m_ibd_window_base + static_cast<int>(m_ibd_window_index.size()) - 1)};
+    for (int h = m_ibd_window_base; h <= check_end; ++h) {
+        const CBlockIndex* pindex{m_ibd_window_index[h - m_ibd_window_base]};
+        if (!pindex->IsValid(BLOCK_VALID_TREE) ||
+            (!can_witness && DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_SEGWIT))) {
+            effective_best_height = h - 1;
+            break;
+        }
+    }
+    if (effective_best_height <= active_tip->nHeight) return true;
+
+    auto is_stored = [this](int h) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        const size_t offset{static_cast<size_t>(h - m_ibd_window_base)};
+        if (offset >= m_ibd_window_index.size()) return false;
+        const CBlockIndex* pindex{m_ibd_window_index[offset]};
+        return (pindex->nStatus & BLOCK_HAVE_DATA) != 0 || m_chainman.ActiveChain().Contains(*pindex);
+    };
+
+    auto sel = m_block_download_scheduler.SelectBlocksForPeer(
+        peer.m_id,
+        effective_best_height,
+        m_block_download_scheduler.Config().max_peer_inflight_blocks,
+        now,
+        is_stored);
+
+    for (int h : sel.hedged_heights) {
+        const size_t offset{static_cast<size_t>(h - m_ibd_window_base)};
+        if (offset < m_ibd_window_index.size()) {
+            vHedgedBlocks.push_back(m_ibd_window_index[offset]);
+        }
+    }
+    for (int h : sel.heights) {
+        const size_t offset{static_cast<size_t>(h - m_ibd_window_base)};
+        if (offset < m_ibd_window_index.size()) {
+            vBlocks.push_back(m_ibd_window_index[offset]);
+        }
+    }
+    nodeStaller = sel.staller;
     return true;
 }
 
@@ -1895,6 +2076,7 @@ void PeerManagerImpl::InitializeNode(const CNode& node, ServiceFlags our_service
     {
         LOCK(cs_main); // For m_node_states
         m_node_states.try_emplace(m_node_states.end(), nodeid);
+        m_block_download_scheduler.AddPeer(nodeid, /*is_temp_ibd_helper=*/false, GetTime<std::chrono::microseconds>());
     }
     WITH_LOCK(m_tx_download_mutex, m_txdownloadman.CheckIsEmpty(nodeid));
 
@@ -2004,6 +2186,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     m_outbound_peers_with_protect_from_disconnect -= state->m_chain_sync.m_protect;
     assert(m_outbound_peers_with_protect_from_disconnect >= 0);
 
+    m_block_download_scheduler.RemovePeer(nodeid);
     m_node_states.erase(nodeid);
     if (m_parallel_headers_redownload) m_parallel_headers_redownload->ReleasePeer(nodeid);
 
@@ -2331,6 +2514,7 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman,
       m_txdownloadman{node::TxDownloadOptions{pool, opts.deterministic_rng}},
       m_warnings{warnings},
       m_opts{opts},
+      m_block_download_scheduler{node::BlockDownloadConfig::ForNode(chainman.m_block_cache.Budget(), chainman.m_blockman.IsPruneMode())},
       m_inbound_inv_bucket(/*rate=*/m_opts.tx_send_rate, /*mult=*/1.0),
       m_outbound_inv_bucket(/*rate=*/m_opts.tx_send_rate, /*mult=*/OUTBOUND_INVENTORY_BUCKET_MULTIPLIER)
 {
@@ -4023,6 +4207,10 @@ void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlo
 bool PeerManagerImpl::BlockProcessed(const uint256& hash, bool new_block)
 {
     LOCK(cs_main);
+    const CBlockIndex* const pindex{m_chainman.m_blockman.LookupBlockIndex(hash)};
+    if (pindex && (new_block || (pindex->nStatus & BLOCK_HAVE_DATA)) && IsInActiveDownloadWindow(pindex)) {
+        m_block_download_scheduler.MarkBlockStored(pindex->nHeight, /*block_bytes=*/0, GetTime<std::chrono::microseconds>());
+    }
     if (new_block) {
         // In case this block came from a different peer than we requested
         // from, we can erase the block request now anyway (as we just stored
@@ -4033,7 +4221,6 @@ bool PeerManagerImpl::BlockProcessed(const uint256& hash, bool new_block)
         // sender's record stays for that verdict, which erases it (BlockChecked()); this copy's sender was
         // never recorded over it. Once the block is connected or failed, or when it was not stored at all,
         // the record is this copy's and goes.
-        const CBlockIndex* pindex{m_chainman.m_blockman.LookupBlockIndex(hash)};
         const bool verdict_pending{pindex && !(pindex->nStatus & BLOCK_FAILED_VALID) && !pindex->IsValid(BLOCK_VALID_SCRIPTS) &&
                                    ((pindex->nStatus & BLOCK_HAVE_DATA) || m_chainman.IsBlockBeingStored(*pindex))};
         if (!verdict_pending) mapBlockSource.erase(hash);
@@ -4165,34 +4352,28 @@ bool PeerManagerImpl::HandOffBlock(Peer& peer, const CNode& pfrom, DataStream& r
         const auto entry{std::find_if(first, last, [&](const auto& e) { return e.second.first == peer.m_id; })};
         if (entry == last) return false;
         CNodeState& state{*Assert(State(peer.m_id))};
-        // What the peer took for a block it was asked for decides how many it is asked for at a time,
-        // whether or not the block is handed off.
+        const auto in_flight{entry->second.second};
+        const CBlockIndex* const pindex{in_flight->pindex};
+        // Feed wire delivery timing and byte size to the IBD block download scheduler,
+        // whether or not this block is handed off to the receive pool.
         const auto now{std::chrono::duration_cast<std::chrono::microseconds>(time_received.time_since_epoch())};
-        if (state.m_block_delivery_since != 0us && now >= state.m_block_delivery_since) {
-            auto took{now - state.m_block_delivery_since};
-            // A block that started at its request waited for the round trip as well: without it, a peer far away
-            // would be judged by its latency and never asked for a second block, the one that shows its pace.
-            if (state.m_block_delivery_from_request) {
-                const NodeClock::duration min_ping{pfrom.m_min_ping_time.load()};
-                if (min_ping != NodeClock::duration::max()) took -= std::min(took, std::chrono::duration_cast<std::chrono::microseconds>(min_ping));
-            }
-            // A block read together with the one before it, or under a clock that stands still, took no time.
-            took = std::max<std::chrono::microseconds>(took, 1us);
-            state.m_block_delivery_time = state.m_block_delivery_time == 0us ? took : (3 * state.m_block_delivery_time + took) / 4;
+        const NodeClock::duration min_ping{pfrom.m_min_ping_time.load()};
+        if (min_ping != NodeClock::duration::max()) {
+            m_block_download_scheduler.UpdatePeerRtt(peer.m_id, std::chrono::duration_cast<std::chrono::microseconds>(min_ping));
         }
-        state.m_block_delivery_since = now;
-        state.m_block_delivery_from_request = false;
+        const int sched_height{IsInActiveDownloadWindow(pindex) ? pindex->nHeight : -1};
+        m_block_download_scheduler.OnBlockReceived(peer.m_id, sched_height, recv.size(), now, /*stored=*/false);
         if (limit < 1) return false;
         // The request stays until the block is stored; its place among the peer's requests is free from here on.
         // The download timeout is for the first block the peer is still to send: where that was this block, its
         // time starts again for the next one.
-        const auto in_flight{entry->second.second};
         if (FirstOnTheWire(state.vBlocksInFlight) == in_flight) {
             state.m_downloading_since = std::max(state.m_downloading_since, GetTime<std::chrono::microseconds>());
         }
         in_flight->with_pool = true;
         // The peer delivered: it is not stalling.
         state.m_stalling_since = 0us;
+        m_block_download_scheduler.SetPeerStalling(peer.m_id, false);
     }
     // Charge at least BLOCK_TASK_MIN_BYTES per queued task so a flood of tiny early-chain
     // blocks remains bounded by ReceiveTasksByteLimit() without needing a separate low task count cap.
@@ -7134,6 +7315,8 @@ bool PeerManagerImpl::SendMessages(CNode& node)
             if (node.IsManualConn()) {
                 LogInfo("Pausing block downloads from stalling manual peer=%d for %d seconds\n", node.GetId(), count_seconds(MANUAL_PEER_BLOCK_DOWNLOAD_COOLDOWN));
                 state.m_block_download_paused_until = current_time + MANUAL_PEER_BLOCK_DOWNLOAD_COOLDOWN;
+                m_block_download_scheduler.SetPeerPausedUntil(node.GetId(), state.m_block_download_paused_until);
+                m_block_download_scheduler.SetPeerStalling(node.GetId(), false);
                 while (!state.vBlocksInFlight.empty()) {
                     RemoveBlockRequest(state.vBlocksInFlight.front().pindex->GetBlockHash(), node.GetId());
                 }
@@ -7146,6 +7329,23 @@ bool PeerManagerImpl::SendMessages(CNode& node)
             const auto new_timeout = std::min(2 * stalling_timeout, BLOCK_STALLING_TIMEOUT_MAX);
             if (stalling_timeout != new_timeout && m_block_stalling_timeout.compare_exchange_strong(stalling_timeout, new_timeout)) {
                 LogDebug(BCLog::NET, "Increased stalling timeout temporarily to %d seconds\n", count_seconds(new_timeout));
+            }
+            return true;
+        }
+        if (m_block_download_scheduler.ConsumeSilentDropper(node.GetId())) {
+            // A peer silently skipping requested blocks at a rate above our global
+            // hedge budget would otherwise be masked by hedging until a window stall.
+            if (node.IsManualConn() || node.HasPermission(NetPermissionFlags::NoBan)) {
+                LogInfo("Pausing block downloads from peer=%d after repeated unfulfilled hedged requests for %d seconds\n",
+                        node.GetId(), count_seconds(MANUAL_PEER_BLOCK_DOWNLOAD_COOLDOWN));
+                state.m_block_download_paused_until = current_time + MANUAL_PEER_BLOCK_DOWNLOAD_COOLDOWN;
+                m_block_download_scheduler.SetPeerPausedUntil(node.GetId(), state.m_block_download_paused_until);
+                while (!state.vBlocksInFlight.empty()) {
+                    RemoveBlockRequest(state.vBlocksInFlight.front().pindex->GetBlockHash(), node.GetId());
+                }
+            } else {
+                LogInfo("Peer is repeatedly dropping requested blocks, %s", node.DisconnectMsg());
+                node.fDisconnect = true;
             }
             return true;
         }
@@ -7225,19 +7425,22 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         // Whether this pass of requests is in initial block download (ChainstateManager::IsInitialBlockDownload()):
         // read once, for how many and for whom.
         const bool request_in_ibd{m_chainman.IsInitialBlockDownload()};
-        const int blocks_at_a_time{request_in_ibd ? state.BlocksToAskFor() : MAX_BLOCKS_IN_TRANSIT_PER_PEER};
+        const int blocks_at_a_time{request_in_ibd ? std::max(1, m_block_download_scheduler.ComputePeerBlockBudget(node.GetId())) : MAX_BLOCKS_IN_TRANSIT_PER_PEER};
         auto get_inflight_budget = [&state, blocks_at_a_time]() {
             const auto on_the_wire{std::ranges::count_if(state.vBlocksInFlight, [](const QueuedBlock& block) { return !block.with_pool; })};
             return std::max(0, blocks_at_a_time - static_cast<int>(on_the_wire));
         };
         if (CanServeBlocks(peer) && can_request_blocks_from_peer && ((sync_blocks_and_headers_from_peer && !IsLimitedPeer(peer)) || !request_in_ibd) && get_inflight_budget() > 0) {
             std::vector<const CBlockIndex*> vToDownload;
+            std::vector<const CBlockIndex*> vHedgedDownload;
             NodeId staller = -1;
 
             // If there are multiple chainstates, download blocks for the
             // current chainstate first, to prioritize getting to network tip
             // before downloading historical blocks.
-            FindNextBlocksToDownload(peer, get_inflight_budget(), vToDownload, staller);
+            if (!request_in_ibd || !SelectIBDBlocksFromScheduler(node, peer, state, current_time, vToDownload, vHedgedDownload, staller)) {
+                FindNextBlocksToDownload(peer, get_inflight_budget(), vToDownload, staller);
+            }
             auto historical_blocks{m_chainman.GetHistoricalBlockRange()};
             if (historical_blocks && !IsLimitedPeer(peer)) {
                 // If the first needed historical block is not an ancestor of the last,
@@ -7248,10 +7451,13 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                     get_inflight_budget(),
                     vToDownload, from_tip, historical_blocks->second);
             }
-            // The peer has nothing to send: the first of these blocks starts now.
-            if (!vToDownload.empty() && get_inflight_budget() == blocks_at_a_time) {
-                state.m_block_delivery_since = current_time;
-                state.m_block_delivery_from_request = true;
+            for (const CBlockIndex* pindex : vHedgedDownload) {
+                if (BlockRequested(node.GetId(), *pindex, /*pit=*/nullptr, /*hedged=*/true)) {
+                    uint32_t nFetchFlags = GetFetchFlags(peer);
+                    vGetData.emplace_back(MSG_BLOCK | nFetchFlags, pindex->GetBlockHash());
+                    LogDebug(BCLog::NET, "Hedging block %s (%d) peer=%d\n", pindex->GetBlockHash().ToString(),
+                        pindex->nHeight, node.GetId());
+                }
             }
             for (const CBlockIndex *pindex : vToDownload) {
                 uint32_t nFetchFlags = GetFetchFlags(peer);
@@ -7260,7 +7466,8 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                 LogDebug(BCLog::NET, "Requesting block %s (%d) peer=%d\n", pindex->GetBlockHash().ToString(),
                     pindex->nHeight, node.GetId());
             }
-            if (state.vBlocksInFlight.empty() && staller != -1) {
+            const bool no_primary_inflight{std::ranges::none_of(state.vBlocksInFlight, [](const QueuedBlock& block) { return !block.is_hedged; })};
+            if (no_primary_inflight && staller != -1) {
                 // The download window is measured from the connected tip, which in initial block download
                 // lags the blocks already stored: the verdict waits until the connector has nothing left to
                 // attempt, and for the blocks still with the receive pool, which have not reached it yet.
@@ -7268,6 +7475,7 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                     // Decided on a later pass.
                 } else if (State(staller)->m_stalling_since == 0us) {
                     State(staller)->m_stalling_since = current_time;
+                    m_block_download_scheduler.SetPeerStalling(staller, true);
                     LogDebug(BCLog::NET, "Stall started peer=%d\n", staller);
                 }
             }
