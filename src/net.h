@@ -1506,9 +1506,10 @@ private:
     /**
      * Generate a collection of sockets to check for IO readiness.
      * @param[in] nodes Select from these nodes' sockets.
+     * @param[in] include_listen Whether to include listening sockets in the wait set.
      * @return sockets to check for readiness
      */
-    Sock::EventsPerSock GenerateWaitSockets(std::span<CNode* const> nodes);
+    Sock::EventsPerSock GenerateWaitSockets(std::span<CNode* const> nodes, bool include_listen = true);
 
     /**
      * Check connected and listening sockets for IO readiness and process them accordingly.
@@ -1525,6 +1526,12 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(!m_total_bytes_sent_mutex, !mutexMsgProc);
 
     /**
+     * Perform send/receive I/O for a single connected node once readiness is reported.
+     */
+    void ServiceNodeIo(CNode& node, bool recv_set, bool send_set, bool error_set)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_total_bytes_sent_mutex, !mutexMsgProc);
+
+    /**
      * Accept incoming connections, one from each read-ready listening socket.
      * @param[in] events_per_sock Sockets that are ready for IO.
      */
@@ -1532,7 +1539,13 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
 
     /// \anchor net
-    void ThreadSocketHandler() EXCLUSIVE_LOCKS_REQUIRED(!m_total_bytes_sent_mutex, !mutexMsgProc, !m_nodes_mutex, !m_reconnections_mutex);
+    void ThreadIoShard(size_t shard_idx) EXCLUSIVE_LOCKS_REQUIRED(!m_total_bytes_sent_mutex, !mutexMsgProc, !m_nodes_mutex, !m_reconnections_mutex);
+    size_t IoShardForNode(NodeId id) const noexcept
+    {
+        return m_io_shards.empty() ? 0 : (static_cast<uint64_t>(id) % m_io_shards.size());
+    }
+    void WakeIoShard(NodeId id) const noexcept;
+    void WakeAllIoShards() const noexcept;
     /// \anchor dnsseed
     void ThreadDNSAddressSeed() EXCLUSIVE_LOCKS_REQUIRED(!m_addr_fetches_mutex, !m_nodes_mutex);
 
@@ -1779,8 +1792,14 @@ private:
      */
     std::unique_ptr<i2p::sam::Session> m_i2p_sam_session;
 
+    struct IoShard {
+        SockWakeup wakeup;
+        std::thread thread;
+    };
+    std::vector<std::unique_ptr<IoShard>> m_io_shards;
+    std::atomic<bool> m_io_shards_active{false};
+
     std::thread threadDNSAddressSeed;
-    std::thread threadSocketHandler;
     std::thread threadOpenAddedConnections;
     std::thread threadOpenConnections;
     std::thread threadMessageHandler;

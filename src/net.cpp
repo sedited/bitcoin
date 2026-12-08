@@ -13,6 +13,7 @@
 #include <chainparams.h>
 #include <common/args.h>
 #include <common/netif.h>
+#include <common/system.h>
 #include <compat/compat.h>
 #include <consensus/consensus.h>
 #include <crypto/common.h>
@@ -60,6 +61,7 @@
 #include <ratio>
 #include <set>
 #include <string_view>
+#include <typeinfo>
 #include <unordered_map>
 #include <vector>
 
@@ -1773,6 +1775,8 @@ bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::opti
                 pnode->ConnectedThroughNetwork(),
                 TicksSinceEpoch<std::chrono::seconds>(pnode->m_connected));
             pnode->fDisconnect = true;
+            WakeIoShard(pnode->GetId());
+            WakeIoShard(0);
             return true;
         }
     }
@@ -1909,6 +1913,7 @@ void CConnman::CreateNodeFromAcceptedSocket(std::unique_ptr<Sock>&& sock,
         LOCK(m_nodes_mutex);
         m_nodes.push_back(pnode);
     }
+    WakeIoShard(pnode->GetId());
     LogDebug(BCLog::NET, "connection from %s accepted\n", addr.ToStringAddrPort());
     TRACEPOINT(net, inbound_connection,
         pnode->GetId(),
@@ -2134,15 +2139,25 @@ bool CConnman::InactivityCheck(const CNode& node, NodeClock::time_point now) con
     return false;
 }
 
-Sock::EventsPerSock CConnman::GenerateWaitSockets(std::span<CNode* const> nodes)
+namespace {
+bool IsRealSock(const Sock& sock) noexcept
+{
+    return typeid(sock) == typeid(Sock);
+}
+} // namespace
+
+Sock::EventsPerSock CConnman::GenerateWaitSockets(std::span<CNode* const> nodes, bool include_listen)
 {
     Sock::EventsPerSock events_per_sock;
 
-    for (const ListenSocket& hListenSocket : vhListenSocket) {
-        events_per_sock.emplace(hListenSocket.sock, Sock::Events{Sock::RecvEvent});
+    if (include_listen) {
+        for (const ListenSocket& hListenSocket : vhListenSocket) {
+            events_per_sock.emplace(hListenSocket.sock, Sock::Events{Sock::RecvEvent});
+        }
     }
 
     for (CNode* pnode : nodes) {
+        if (pnode->fDisconnect) continue;
         bool select_recv = !pnode->fPauseRecv;
         bool select_send;
         {
@@ -2194,6 +2209,105 @@ void CConnman::SocketHandler()
     SocketHandlerListening(events_per_sock);
 }
 
+void CConnman::ServiceNodeIo(CNode& node, bool recv_set, bool send_set, bool error_set)
+{
+    AssertLockNotHeld(m_total_bytes_sent_mutex);
+
+    if (send_set) {
+        // Send data
+        auto [bytes_sent, data_left] = WITH_LOCK(node.cs_vSend, return SocketSendData(node));
+        if (bytes_sent) {
+            RecordBytesSent(bytes_sent);
+
+            // If both receiving and (non-optimistic) sending were possible, we first attempt
+            // sending. If that succeeds, but does not fully drain the send queue, do not
+            // attempt to receive. This avoids needlessly queueing data if the remote peer
+            // is slow at receiving data, by means of TCP flow control. We only do this when
+            // sending actually succeeded to make sure progress is always made; otherwise a
+            // deadlock would be possible when both sides have data to send, but neither is
+            // receiving.
+            if (data_left) recv_set = false;
+        }
+    }
+
+    // Fail closed when an error/hangup arrives while receiving is paused so we
+    // never read past the peer's receive flood buffer on an unrequested event.
+    if (error_set && !recv_set && node.fPauseRecv) {
+        if (!node.fDisconnect) {
+            LogDebug(BCLog::NET, "socket error while receive paused, %s", node.DisconnectMsg());
+        }
+        node.CloseSocketDisconnect();
+        WakeIoShard(0);
+        return;
+    }
+
+    if (recv_set || error_set) {
+        // Typical socket buffer is 8K-64K; drain up to 4 chunks (256 KiB) per readiness event
+        // for fast peers while keeping fairness across connections on this shard.
+        static constexpr int MAX_RECV_ITERS{4};
+        uint8_t pchBuf[0x10000];
+        uint64_t total_recv{0};
+        bool any_notify{false};
+
+        for (int iter = 0; iter < MAX_RECV_ITERS; ++iter) {
+            if (iter > 0 && (node.fPauseRecv || node.fDisconnect)) break;
+            int nBytes = 0;
+            {
+                LOCK(node.m_sock_mutex);
+                if (!node.m_sock) {
+                    break;
+                }
+                nBytes = node.m_sock->Recv(pchBuf, sizeof(pchBuf), MSG_DONTWAIT);
+            }
+            if (nBytes > 0) {
+                bool notify = false;
+                if (!node.ReceiveMsgBytes({pchBuf, static_cast<size_t>(nBytes)}, notify)) {
+                    LogDebug(BCLog::NET,
+                        "receiving message bytes failed, %s",
+                        node.DisconnectMsg()
+                    );
+                    node.CloseSocketDisconnect();
+                    total_recv += static_cast<uint64_t>(nBytes);
+                    break;
+                }
+                total_recv += static_cast<uint64_t>(nBytes);
+                any_notify |= notify;
+                if (static_cast<size_t>(nBytes) < sizeof(pchBuf)) {
+                    break;
+                }
+            } else if (nBytes == 0) {
+                // socket closed gracefully
+                if (!node.fDisconnect) {
+                    LogDebug(BCLog::NET, "socket closed, %s", node.DisconnectMsg());
+                }
+                node.CloseSocketDisconnect();
+                break;
+            } else {
+                // error
+                int nErr = WSAGetLastError();
+                if (nErr != WSAEWOULDBLOCK && nErr != WSAEMSGSIZE && nErr != WSAEINTR && nErr != WSAEINPROGRESS) {
+                    if (!node.fDisconnect) {
+                        LogDebug(BCLog::NET, "socket recv error, %s: %s", node.DisconnectMsg(), NetworkErrorString(nErr));
+                    }
+                    node.CloseSocketDisconnect();
+                }
+                break;
+            }
+        }
+
+        if (total_recv > 0) {
+            RecordBytesRecv(total_recv);
+        }
+        if (any_notify) {
+            node.MarkReceivedMsgsForProcessing();
+            WakeMessageHandler();
+        }
+        if (node.fDisconnect) {
+            WakeIoShard(0);
+        }
+    }
+}
+
 void CConnman::SocketHandlerConnected(const std::vector<CNode*>& nodes,
                                       const Sock::EventsPerSock& events_per_sock)
 {
@@ -2206,9 +2320,6 @@ void CConnman::SocketHandlerConnected(const std::vector<CNode*>& nodes,
             return;
         }
 
-        //
-        // Receive
-        //
         bool recvSet = false;
         bool sendSet = false;
         bool errorSet = false;
@@ -2225,74 +2336,12 @@ void CConnman::SocketHandlerConnected(const std::vector<CNode*>& nodes,
             }
         }
 
-        if (sendSet) {
-            // Send data
-            auto [bytes_sent, data_left] = WITH_LOCK(pnode->cs_vSend, return SocketSendData(*pnode));
-            if (bytes_sent) {
-                RecordBytesSent(bytes_sent);
+        ServiceNodeIo(*pnode, recvSet, sendSet, errorSet);
 
-                // If both receiving and (non-optimistic) sending were possible, we first attempt
-                // sending. If that succeeds, but does not fully drain the send queue, do not
-                // attempt to receive. This avoids needlessly queueing data if the remote peer
-                // is slow at receiving data, by means of TCP flow control. We only do this when
-                // sending actually succeeded to make sure progress is always made; otherwise a
-                // deadlock would be possible when both sides have data to send, but neither is
-                // receiving.
-                if (data_left) recvSet = false;
-            }
+        if (!pnode->fDisconnect && InactivityCheck(*pnode, now)) {
+            pnode->fDisconnect = true;
+            WakeIoShard(0);
         }
-
-        if (recvSet || errorSet)
-        {
-            // typical socket buffer is 8K-64K
-            uint8_t pchBuf[0x10000];
-            int nBytes = 0;
-            {
-                LOCK(pnode->m_sock_mutex);
-                if (!pnode->m_sock) {
-                    continue;
-                }
-                nBytes = pnode->m_sock->Recv(pchBuf, sizeof(pchBuf), MSG_DONTWAIT);
-            }
-            if (nBytes > 0)
-            {
-                bool notify = false;
-                if (!pnode->ReceiveMsgBytes({pchBuf, (size_t)nBytes}, notify)) {
-                    LogDebug(BCLog::NET,
-                        "receiving message bytes failed, %s",
-                        pnode->DisconnectMsg()
-                    );
-                    pnode->CloseSocketDisconnect();
-                }
-                RecordBytesRecv(nBytes);
-                if (notify) {
-                    pnode->MarkReceivedMsgsForProcessing();
-                    WakeMessageHandler();
-                }
-            }
-            else if (nBytes == 0)
-            {
-                // socket closed gracefully
-                if (!pnode->fDisconnect) {
-                    LogDebug(BCLog::NET, "socket closed, %s", pnode->DisconnectMsg());
-                }
-                pnode->CloseSocketDisconnect();
-            }
-            else if (nBytes < 0)
-            {
-                // error
-                int nErr = WSAGetLastError();
-                if (nErr != WSAEWOULDBLOCK && nErr != WSAEMSGSIZE && nErr != WSAEINTR && nErr != WSAEINPROGRESS)
-                {
-                    if (!pnode->fDisconnect) {
-                        LogDebug(BCLog::NET, "socket recv error, %s: %s", pnode->DisconnectMsg(), NetworkErrorString(nErr));
-                    }
-                    pnode->CloseSocketDisconnect();
-                }
-            }
-        }
-
-        if (InactivityCheck(*pnode, now)) pnode->fDisconnect = true;
     }
 }
 
@@ -2311,14 +2360,76 @@ void CConnman::SocketHandlerListening(const Sock::EventsPerSock& events_per_sock
     }
 }
 
-void CConnman::ThreadSocketHandler()
+void CConnman::WakeIoShard(NodeId id) const noexcept
+{
+    if (!m_io_shards_active.load(std::memory_order_acquire)) return;
+    if (m_io_shards.empty()) return;
+    m_io_shards[IoShardForNode(id)]->wakeup.Wake();
+}
+
+void CConnman::WakeAllIoShards() const noexcept
+{
+    if (!m_io_shards_active.load(std::memory_order_acquire)) return;
+    for (const auto& shard : m_io_shards) {
+        shard->wakeup.Wake();
+    }
+}
+
+void CConnman::ThreadIoShard(size_t shard_idx)
 {
     AssertLockNotHeld(m_total_bytes_sent_mutex);
 
+    SockWakeup& wakeup{m_io_shards[shard_idx]->wakeup};
+    const size_t num_shards{m_io_shards.size()};
+    const auto timeout{std::chrono::milliseconds(SELECT_TIMEOUT_MILLISECONDS)};
+
     while (!m_interrupt_net->interrupted()) {
-        DisconnectNodes();
-        NotifyNumConnectionsChanged();
-        SocketHandler();
+        // Consume any pending wakeup before checking interruption, disconnecting
+        // nodes, or inspecting node queues so any concurrent Interrupt(),
+        // fDisconnect, PushMessage(), or fPauseRecv change is either observed
+        // below or re-arms the wakeup socket.
+        wakeup.Drain();
+        if (m_interrupt_net->interrupted()) break;
+
+        if (shard_idx == 0) {
+            DisconnectNodes();
+            NotifyNumConnectionsChanged();
+        }
+
+        std::vector<CNode*> shard_nodes;
+        {
+            LOCK(m_nodes_mutex);
+            for (CNode* pnode : m_nodes) {
+                if (static_cast<uint64_t>(pnode->GetId()) % num_shards == shard_idx) {
+                    pnode->AddRef();
+                    shard_nodes.push_back(pnode);
+                }
+            }
+        }
+        struct ReleaseGuard {
+            std::vector<CNode*>& nodes;
+            ~ReleaseGuard()
+            {
+                for (CNode* pnode : nodes) pnode->Release();
+            }
+        } release_guard{shard_nodes};
+
+        Sock::EventsPerSock events_per_sock{GenerateWaitSockets(shard_nodes, /*include_listen=*/shard_idx == 0)};
+        const bool all_real{std::ranges::all_of(events_per_sock, [](const auto& kv) { return IsRealSock(*kv.first); })};
+        if (all_real && wakeup.IsValid()) {
+            events_per_sock.emplace(wakeup.ReadSock(), Sock::Events{Sock::RecvEvent});
+        }
+
+        if (events_per_sock.empty() || !events_per_sock.begin()->first->WaitMany(timeout, events_per_sock)) {
+            m_interrupt_net->sleep_for(timeout);
+        }
+
+        if (m_interrupt_net->interrupted()) break;
+
+        SocketHandlerConnected(shard_nodes, events_per_sock);
+        if (shard_idx == 0) {
+            SocketHandlerListening(events_per_sock);
+        }
     }
 }
 
@@ -3185,6 +3296,7 @@ bool CConnman::OpenNetworkConnection(const CAddress& addrConnect,
         // update connection count by network
         if (pnode->IsManualOrFullOutboundConn()) ++m_network_conn_counts[pnode->addr.GetNetwork()];
     }
+    WakeIoShard(pnode->GetId());
 
     TRACEPOINT(net, outbound_connection,
         pnode->GetId(),
@@ -3288,12 +3400,20 @@ void CConnman::ThreadMessageHandler()
                     continue;
 
                 // Receive messages
+                const bool was_pause_recv{pnode->fPauseRecv.load()};
                 bool fMoreNodeWork{m_msgproc->ProcessMessages(*pnode, flagInterruptMsgProc)};
+                if (was_pause_recv && !pnode->fPauseRecv.load()) {
+                    WakeIoShard(pnode->GetId());
+                }
                 fMoreWork |= (fMoreNodeWork && !pnode->fPauseSend);
                 if (flagInterruptMsgProc)
                     return;
                 // Send messages
                 m_msgproc->SendMessages(*pnode);
+                if (pnode->fDisconnect) {
+                    WakeIoShard(pnode->GetId());
+                    WakeIoShard(0);
+                }
 
                 if (flagInterruptMsgProc)
                     return;
@@ -3701,8 +3821,17 @@ bool CConnman::Start(CScheduler& scheduler, const Options& connOptions)
         fMsgProcWake = false;
     }
 
-    // Send and receive from sockets, accept connections
-    threadSocketHandler = std::thread(&util::TraceThread, "net", [this] { ThreadSocketHandler(); });
+    // Send and receive from sockets across pinned I/O shards, accepting connections on shard 0.
+    const size_t num_io_shards{static_cast<size_t>(std::clamp(GetNumCores() / 4, 1, 4))};
+    m_io_shards.clear();
+    m_io_shards.reserve(num_io_shards);
+    for (size_t i = 0; i < num_io_shards; ++i) {
+        m_io_shards.push_back(std::make_unique<IoShard>());
+    }
+    m_io_shards_active.store(true, std::memory_order_release);
+    for (size_t i = 0; i < num_io_shards; ++i) {
+        m_io_shards[i]->thread = std::thread(&util::TraceThread, strprintf("net-io-%u", i), [this, i] { ThreadIoShard(i); });
+    }
 
     if (!gArgs.GetBoolArg("-dnsseed", DEFAULT_DNSSEED))
         LogInfo("DNS seeding disabled\n");
@@ -3775,6 +3904,7 @@ void CConnman::Interrupt()
     condMsgProc.notify_all();
 
     (*m_interrupt_net)();
+    WakeAllIoShards();
     g_socks5_interrupt();
 
     if (semOutbound) {
@@ -3809,8 +3939,16 @@ void CConnman::StopThreads()
         threadOpenAddedConnections.join();
     if (threadDNSAddressSeed.joinable())
         threadDNSAddressSeed.join();
-    if (threadSocketHandler.joinable())
-        threadSocketHandler.join();
+    m_io_shards_active.store(false, std::memory_order_release);
+    for (auto& shard : m_io_shards) {
+        shard->wakeup.Wake();
+    }
+    for (auto& shard : m_io_shards) {
+        if (shard->thread.joinable()) {
+            shard->thread.join();
+        }
+    }
+    m_io_shards.clear();
 }
 
 void CConnman::StopNodes()
@@ -4005,6 +4143,8 @@ bool CConnman::DisconnectNode(std::string_view strNode)
         CNode* node{*it};
         LogDebug(BCLog::NET, "disconnect by address%s match, %s", (fLogIPs ? strprintf("=%s", strNode) : ""), node->DisconnectMsg());
         node->fDisconnect = true;
+        WakeIoShard(node->GetId());
+        WakeIoShard(0);
         return true;
     }
     return false;
@@ -4019,6 +4159,8 @@ bool CConnman::DisconnectNode(const CSubNet& subnet)
         if (subnet.Match(pnode->addr)) {
             LogDebug(BCLog::NET, "disconnect by subnet%s match, %s", (fLogIPs ? strprintf("=%s", subnet.ToString()) : ""), pnode->DisconnectMsg());
             pnode->fDisconnect = true;
+            WakeIoShard(pnode->GetId());
+            WakeIoShard(0);
             disconnected = true;
         }
     }
@@ -4038,6 +4180,8 @@ bool CConnman::DisconnectNode(NodeId id)
         if (id == pnode->GetId()) {
             LogDebug(BCLog::NET, "disconnect by id, %s", pnode->DisconnectMsg());
             pnode->fDisconnect = true;
+            WakeIoShard(pnode->GetId());
+            WakeIoShard(0);
             return true;
         }
     }
@@ -4280,6 +4424,8 @@ void CConnman::PushMessage(CNode* pnode, CSerializedNetMsg&& msg)
         msg.data.data()
     );
 
+    const bool shards_active{m_io_shards_active.load(std::memory_order_acquire)};
+    bool need_wake_shard{false};
     size_t nBytesSent = 0;
     {
         LOCK(pnode->cs_vSend);
@@ -4298,17 +4444,23 @@ void CConnman::PushMessage(CNode* pnode, CSerializedNetMsg&& msg)
         // Move message to vSendMsg queue.
         pnode->vSendMsg.push_back(std::move(msg));
 
-        // If there was nothing to send before, and there is now (predicted by the "more" value
-        // returned by the GetBytesToSend call above), attempt "optimistic write":
-        // because the poll/select loop may pause for SELECT_TIMEOUT_MILLISECONDS before actually
-        // doing a send, try sending from the calling thread if the queue was empty before.
-        // With a V1Transport, more will always be true here, because adding a message always
-        // results in sendable bytes there, but with V2Transport this is not the case (it may
-        // still be in the handshake).
+        // When pinned I/O shards are active with a valid wakeup socket on a real OS socket,
+        // hand off encryption and send() to the peer's I/O shard via Wake() so
+        // ThreadMessageHandler never spends CPU encrypting or blocking on send().
+        // Fall back to optimistic inline send when shards are inactive (unit tests calling
+        // PushMessage without Start()) or on mock sockets.
         if (queue_was_empty && more) {
-            std::tie(nBytesSent, std::ignore) = SocketSendData(*pnode);
+            const bool use_shard{shards_active && !m_io_shards.empty() &&
+                                 m_io_shards[IoShardForNode(pnode->GetId())]->wakeup.IsValid() &&
+                                 WITH_LOCK(pnode->m_sock_mutex, return pnode->m_sock && IsRealSock(*pnode->m_sock))};
+            if (use_shard) {
+                need_wake_shard = true;
+            } else {
+                std::tie(nBytesSent, std::ignore) = SocketSendData(*pnode);
+            }
         }
     }
+    if (need_wake_shard) WakeIoShard(pnode->GetId());
     if (nBytesSent) RecordBytesSent(nBytesSent);
 }
 
