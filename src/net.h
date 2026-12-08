@@ -107,6 +107,9 @@ inline constexpr bool DEFAULT_FIXEDSEEDS{true};
 inline constexpr size_t DEFAULT_MAXRECEIVEBUFFER = 5 * 1000;
 inline constexpr size_t DEFAULT_MAXSENDBUFFER    = 1 * 1000;
 
+/** Default per-connection receive flood buffer for outbound peers, scaled continuously with host RAM and outbound slot count. */
+size_t DefaultOutboundReceiveBufferSize(std::optional<uint64_t> total_ram_bytes, size_t max_outbound_slots);
+
 inline constexpr bool DEFAULT_V2_TRANSPORT{true};
 
 struct AddedNodeParams {
@@ -1100,6 +1103,8 @@ public:
         BanMan* m_banman = nullptr;
         unsigned int nSendBufferMaxSize = 0;
         unsigned int nReceiveFloodSize = 0;
+        size_t nOutboundReceiveFloodSize = 0;
+        std::optional<uint64_t> m_total_ram_bytes;
         uint64_t nMaxOutboundLimit = 0;
         int64_t m_peer_connect_timeout = DEFAULT_PEER_CONNECT_TIMEOUT;
         std::vector<std::string> vSeedNodes;
@@ -1137,6 +1142,12 @@ public:
         m_msgproc = connOptions.m_msgproc;
         nSendBufferMaxSize = connOptions.nSendBufferMaxSize;
         nReceiveFloodSize = connOptions.nReceiveFloodSize;
+        const size_t outbound_slots{static_cast<size_t>(std::max(1, m_max_outbound_full_relay + m_max_outbound_block_relay))};
+        m_outbound_recv_flood_size = connOptions.nOutboundReceiveFloodSize
+            ? connOptions.nOutboundReceiveFloodSize
+            : (connOptions.m_total_ram_bytes
+                ? DefaultOutboundReceiveBufferSize(connOptions.m_total_ram_bytes, outbound_slots)
+                : nReceiveFloodSize);
         m_peer_connect_timeout = std::chrono::seconds{connOptions.m_peer_connect_timeout};
         {
             LOCK(m_total_bytes_sent_mutex);
@@ -1665,6 +1676,7 @@ private:
 
     unsigned int nSendBufferMaxSize{0};
     unsigned int nReceiveFloodSize{0};
+    size_t m_outbound_recv_flood_size{0};
 
     std::vector<ListenSocket> vhListenSocket;
     std::atomic<bool> fNetworkActive{true};

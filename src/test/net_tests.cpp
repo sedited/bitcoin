@@ -1842,4 +1842,23 @@ BOOST_AUTO_TEST_CASE(addlocal_onlynet_externalip)
     fDiscover = discover_orig;
 }
 
+BOOST_AUTO_TEST_CASE(default_outbound_receive_buffer_scaling)
+{
+    constexpr size_t BASE{DEFAULT_MAXRECEIVEBUFFER * 1000};
+    constexpr size_t SLOTS{18};
+    BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(std::nullopt, SLOTS), BASE);
+    BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{16} << 30, 0), BASE);
+    BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{2} << 30, SLOTS), BASE);
+    if constexpr (sizeof(size_t) >= 8) {
+        BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{8} << 30, SLOTS), ((uint64_t{8} << 30) / 32) / SLOTS);
+        BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{16} << 30, SLOTS), ((uint64_t{16} << 30) / 32) / SLOTS);
+        // Fewer outbound slots allow a proportionally larger per-peer buffer within the same RAM share.
+        BOOST_CHECK_GT(DefaultOutboundReceiveBufferSize(uint64_t{16} << 30, 10),
+                       DefaultOutboundReceiveBufferSize(uint64_t{16} << 30, SLOTS));
+        BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{64} << 30, SLOTS), size_t{64} << 20);
+    } else {
+        BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{64} << 30, SLOTS), BASE);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
