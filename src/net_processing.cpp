@@ -1140,8 +1140,8 @@ private:
 
     // Bound active RunBlockIO disk reads from BlockManager::BLOCK_IO_THREADS (one full pool
     // width per syncing peer, 4x globally so workers stay fed without starving block writes),
-    // and bound buffered ready messages by bytes (GetSendBufferSize() per peer, ReceiveTasksByteLimit()
-    // globally) so prefetch scales naturally across 500 B..4 MB blocks and -maxsendbuffer.
+    // and bound buffered ready messages by bytes (GetSendBufferSize() per peer, 4x globally)
+    // so prefetch scales naturally across 500 B..4 MB blocks and -maxsendbuffer.
     static constexpr size_t MAX_BLOCK_SEND_IO_PER_PEER{static_cast<size_t>(node::BlockManager::BLOCK_IO_THREADS)};
     static constexpr size_t MAX_BLOCK_SEND_IO_TOTAL{MAX_BLOCK_SEND_IO_PER_PEER * 4};
     //! Minimum per-task memory charge so tiny early-chain blocks stay bounded within byte budgets.
@@ -3251,9 +3251,10 @@ size_t PeerManagerImpl::AsyncBlockSendPeerByteLimit() const
 
 size_t PeerManagerImpl::AsyncBlockSendGlobalByteLimit() const
 {
-    // Scale total buffered async block sends with the same BlockCache-derived memory budget
-    // used by the receive pool, ensuring at least two peers' send buffers fit concurrently.
-    return std::max<size_t>(ReceiveTasksByteLimit(), AsyncBlockSendPeerByteLimit() * 2);
+    // Bound total buffered async block sends from -maxsendbuffer (4x per-peer send
+    // buffer, 32 MiB default) rather than IBD -blockcache so raising -blockcache for
+    // IBD cannot let paused upload readers pin gigabytes of RAM after IBD.
+    return AsyncBlockSendPeerByteLimit() * 4;
 }
 
 bool PeerManagerImpl::HasPendingBlockSends(NodeId nodeid) const
@@ -4772,7 +4773,14 @@ void PeerManagerImpl::EndBlockTask(NodeId id, const uint256& hash)
 
 size_t PeerManagerImpl::ReceiveTasksByteLimit() const
 {
-    return std::clamp<size_t>(m_chainman.m_block_cache.Budget() / 2, 16_MiB, 128_MiB);
+    // Bound queued IBD receive-pool block messages to half the explicit BlockCache
+    // budget (floor 16 MiB) so 10G/100G hosts scale with -blockcache while 32-bit
+    // platforms retain a 128 MiB virtual-address-space cap.
+    const size_t budget{std::max<size_t>(m_chainman.m_block_cache.Budget() / 2, 16_MiB)};
+    if constexpr (sizeof(size_t) < 8) {
+        return std::min<size_t>(budget, 128_MiB);
+    }
+    return budget;
 }
 
 bool PeerManagerImpl::ReceivePoolAtCapacity() const
