@@ -548,50 +548,72 @@ CNode* CConnman::ConnectNode(CAddress addrConnect,
             continue;
         }
 
-        NetPermissionFlags permission_flags = NetPermissionFlags::None;
-        std::vector<NetWhitelistPermissions> whitelist_permissions = conn_type == ConnectionType::MANUAL ? vWhitelistedRangeOutgoing : std::vector<NetWhitelistPermissions>{};
-        AddWhitelistPermissionFlags(permission_flags, target_addr, whitelist_permissions);
-
-        // Add node
-        NodeId id = GetNewNodeId();
-        uint64_t nonce = GetDeterministicRandomizer(RANDOMIZER_ID_LOCALHOSTNONCE).Write(id).Finalize();
-        if (!addr_bind.IsValid()) {
-            addr_bind = GetBindAddress(*sock);
-        }
-        uint64_t network_id = GetDeterministicRandomizer(RANDOMIZER_ID_NETWORKKEY)
-                            .Write(target_addr.GetNetClass())
-                            .Write(addr_bind.GetAddrBytes())
-                            // For outbound connections, the port of the bound address is randomly
-                            // assigned by the OS and would therefore not be useful for seeding.
-                            .Write(0)
-                            .Finalize();
-        CNode* pnode = new CNode(id,
-                                std::move(sock),
-                                target_addr,
-                                CalculateKeyedNetGroup(target_addr),
-                                nonce,
-                                addr_bind,
-                                pszDest ? pszDest : "",
-                                conn_type,
-                                /*inbound_onion=*/false,
-                                network_id,
-                                CNodeOptions{
-                                    .permission_flags = permission_flags,
-                                    .proxy_override = proxy_override,
-                                    .i2p_sam_session = std::move(i2p_transient_session),
-                                    .recv_flood_size = m_outbound_recv_flood_size,
-                                    .use_v2transport = use_v2transport,
-                                    .temp_ibd_helper = temp_ibd_helper,
-                                });
-        pnode->AddRef();
-
-        // We're making a new connection, harvest entropy from the time (and our peer count)
-        RandAddEvent((uint32_t)id);
-
-        return pnode;
+        return CreateOutboundNode(std::move(sock),
+                                  target_addr,
+                                  addr_bind,
+                                  pszDest,
+                                  conn_type,
+                                  use_v2transport,
+                                  proxy_override,
+                                  std::move(i2p_transient_session),
+                                  temp_ibd_helper);
     }
 
     return nullptr;
+}
+
+CNode* CConnman::CreateOutboundNode(std::unique_ptr<Sock> sock,
+                                    const CAddress& target_addr,
+                                    const CService& addr_bind_in,
+                                    const char* pszDest,
+                                    ConnectionType conn_type,
+                                    bool use_v2transport,
+                                    const std::optional<Proxy>& proxy_override,
+                                    std::unique_ptr<i2p::sam::Session> i2p_transient_session,
+                                    bool temp_ibd_helper)
+{
+    NetPermissionFlags permission_flags = NetPermissionFlags::None;
+    std::vector<NetWhitelistPermissions> whitelist_permissions = conn_type == ConnectionType::MANUAL ? vWhitelistedRangeOutgoing : std::vector<NetWhitelistPermissions>{};
+    AddWhitelistPermissionFlags(permission_flags, target_addr, whitelist_permissions);
+
+    // Add node
+    NodeId id = GetNewNodeId();
+    uint64_t nonce = GetDeterministicRandomizer(RANDOMIZER_ID_LOCALHOSTNONCE).Write(id).Finalize();
+    CService addr_bind{addr_bind_in};
+    if (!addr_bind.IsValid()) {
+        addr_bind = GetBindAddress(*sock);
+    }
+    uint64_t network_id = GetDeterministicRandomizer(RANDOMIZER_ID_NETWORKKEY)
+                        .Write(target_addr.GetNetClass())
+                        .Write(addr_bind.GetAddrBytes())
+                        // For outbound connections, the port of the bound address is randomly
+                        // assigned by the OS and would therefore not be useful for seeding.
+                        .Write(0)
+                        .Finalize();
+    CNode* pnode = new CNode(id,
+                            std::move(sock),
+                            target_addr,
+                            CalculateKeyedNetGroup(target_addr),
+                            nonce,
+                            addr_bind,
+                            pszDest ? pszDest : "",
+                            conn_type,
+                            /*inbound_onion=*/false,
+                            network_id,
+                            CNodeOptions{
+                                .permission_flags = permission_flags,
+                                .proxy_override = proxy_override,
+                                .i2p_sam_session = std::move(i2p_transient_session),
+                                .recv_flood_size = m_outbound_recv_flood_size,
+                                .use_v2transport = use_v2transport,
+                                .temp_ibd_helper = temp_ibd_helper,
+                            });
+    pnode->AddRef();
+
+    // We're making a new connection, harvest entropy from the time (and our peer count)
+    RandAddEvent((uint32_t)id);
+
+    return pnode;
 }
 
 void CNode::CloseSocketDisconnect()
@@ -3332,6 +3354,14 @@ bool CConnman::OpenNetworkConnection(const CAddress& addrConnect,
 
     if (!pnode)
         return false;
+    AttachOutboundNode(pnode, std::move(grant_outbound));
+
+    return true;
+}
+
+void CConnman::AttachOutboundNode(CNode* pnode, CountingSemaphoreGrant<>&& grant_outbound)
+{
+    AssertLockNotHeld(m_nodes_mutex);
     pnode->grantOutbound = std::move(grant_outbound);
 
     m_msgproc->InitializeNode(*pnode, m_local_services);
@@ -3350,8 +3380,6 @@ bool CConnman::OpenNetworkConnection(const CAddress& addrConnect,
         pnode->ConnectionTypeAsString().c_str(),
         pnode->ConnectedThroughNetwork(),
         GetNodeCount(ConnectionDirection::Out));
-
-    return true;
 }
 
 std::optional<Network> CConnman::PrivateBroadcast::PickNetwork(std::optional<Proxy>& proxy) const

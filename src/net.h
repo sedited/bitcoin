@@ -1634,6 +1634,19 @@ private:
                        bool temp_ibd_helper = false)
         EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex, !m_unused_i2p_sessions_mutex);
 
+    CNode* CreateOutboundNode(std::unique_ptr<Sock> sock,
+                              const CAddress& target_addr,
+                              const CService& addr_bind_in,
+                              const char* pszDest,
+                              ConnectionType conn_type,
+                              bool use_v2transport,
+                              const std::optional<Proxy>& proxy_override,
+                              std::unique_ptr<i2p::sam::Session> i2p_transient_session,
+                              bool temp_ibd_helper);
+
+    void AttachOutboundNode(CNode* pnode, CountingSemaphoreGrant<>&& grant_outbound)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
+
     void AddWhitelistPermissionFlags(NetPermissionFlags& flags, std::optional<CNetAddr> addr, const std::vector<NetWhitelistPermissions>& ranges) const;
 
     void DeleteNode(CNode* pnode);
