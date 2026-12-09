@@ -8,9 +8,12 @@ from test_framework.test_framework import BitcoinTestFramework
 
 from test_framework.p2p import (
     P2PInterface,
+    p2p_lock,
 )
 
 from test_framework.messages import (
+    CBlockHeader,
+    from_hex,
     msg_headers,
 )
 
@@ -23,10 +26,51 @@ from test_framework.blocktools import (
 from test_framework.util import assert_equal
 
 import re
+import shutil
 import time
 
 NODE1_BLOCKS_REQUIRED = 15
 NODE2_BLOCKS_REQUIRED = 2047
+
+
+class GetheadersRecorder(P2PInterface):
+    def __init__(self):
+        super().__init__()
+        self.hashstops = []
+
+    def on_getheaders(self, message):
+        self.hashstops.append(message.hashstop)
+
+
+class SegmentIgnoringHeadersServer(GetheadersRecorder):
+    """Serves a fixed header chain to ordinary getheaders requests, but never
+    answers parallel redownload segment requests (those with a hashstop)."""
+    def __init__(self, genesis_hash, headers):
+        super().__init__()
+        self.headers = headers
+        self.height_of = {genesis_hash: 0} | {h.hash_int: i + 1 for i, h in enumerate(headers)}
+        self.serving = False
+        self.pending = None
+
+    def on_getheaders(self, message):
+        super().on_getheaders(message)
+        if message.hashstop != 0:
+            return
+        if self.serving:
+            self.answer(message)
+        else:
+            self.pending = message
+
+    def answer(self, message):
+        start = next(self.height_of[h] for h in message.locator.vHave if h in self.height_of)
+        self.send_without_ping(msg_headers(headers=self.headers[start:start + 2000]))
+
+    def start_serving(self):
+        with p2p_lock:
+            self.serving = True
+            pending = self.pending
+        if pending is not None:
+            self.answer(pending)
 
 
 class RejectLowDifficultyHeadersTest(BitcoinTestFramework):
@@ -179,10 +223,88 @@ class RejectLowDifficultyHeadersTest(BitcoinTestFramework):
         self.mocktime_all(0)
 
 
+    def test_parallel_headers_redownload(self):
+        self.log.info("Test multi-peer parallel anchored headers redownload after presync")
+        self.sync_all()
+        start_height = self.nodes[0].getblockcount()
+        assert start_height > 4000
+
+        # Restart node2 with an empty chain and a minimumchainwork threshold just above
+        # the current chain (each regtest block adds 2 work), so both peer handshakes
+        # complete before presync can cross the threshold and promote to parallel redownload.
+        target_blocks = start_height + 16
+        min_work_hex = hex((target_blocks + 1) * 2)
+        self.stop_node(2)
+        for subdir in ("blocks", "chainstate"):
+            shutil.rmtree(self.nodes[2].chain_path / subdir, ignore_errors=True)
+        self.start_node(2, extra_args=[f"-minimumchainwork={min_work_hex}", "-checkblockindex=0"])
+
+        self.connect_nodes(2, 0)
+        self.connect_nodes(2, 1)
+        self.wait_until(lambda: len(self.nodes[2].getpeerinfo()) == 2)
+
+        with self.nodes[2].assert_debug_log(
+            expected_msgs=[
+                "Started parallel headers redownload with",
+                "Parallel headers redownload complete",
+            ],
+            timeout=60,
+        ):
+            self.generate(self.nodes[0], 20, sync_fun=lambda: self.sync_blocks(self.nodes[0:2]))
+            self.sync_blocks(self.nodes[0:3], timeout=120)
+
+        assert_equal(self.nodes[2].getblockcount(), self.nodes[0].getblockcount())
+        assert_equal(self.nodes[2].getbestblockhash(), self.nodes[0].getbestblockhash())
+
+    def test_parallel_headers_redownload_abort(self):
+        self.log.info("Test that a stalled parallel headers redownload is abandoned and headers sync restarts")
+        node0 = self.nodes[0]
+        height = node0.getblockcount()
+        hashes = [r["result"] for r in node0.batch([node0.getblockhash.get_request(h) for h in range(1, height + 1)])]
+        headers = [from_hex(CBlockHeader(), r["result"]) for r in node0.batch([node0.getblockheader.get_request(h, False) for h in hashes])]
+        genesis_hash = int(node0.getblockhash(0), 16)
+
+        # Restart node2 with an empty chain that needs exactly node0's chain work.
+        node = self.nodes[2]
+        self.stop_node(2)
+        for subdir in ("blocks", "chainstate"):
+            shutil.rmtree(node.chain_path / subdir, ignore_errors=True)
+        self.start_node(2, extra_args=[f"-minimumchainwork={hex((height + 1) * 2)}", "-checkblockindex=0"])
+        now = int(time.time())
+        node.setmocktime(now)
+
+        # Hold back the headers until both outbound peers are connected, so
+        # that the redownload can be split between them.
+        servers = [node.add_outbound_p2p_connection(SegmentIgnoringHeadersServer(genesis_hash, headers), p2p_idx=i) for i in range(2)]
+        with node.assert_debug_log(expected_msgs=["Started parallel headers redownload with"], timeout=10):
+            for server in servers:
+                server.start_serving()
+            self.wait_until(lambda: all(any(server.hashstops) for server in servers))
+
+        inbound = node.add_p2p_connection(GetheadersRecorder())
+
+        # Past MAX_IDLE_TIMEOUT the redownload is abandoned, and a new initial
+        # getheaders goes out once a sync peer is picked again. Also go past
+        # HEADERS_RESPONSE_TIME, so any peer can be picked.
+        with node.assert_debug_log(expected_msgs=["Parallel headers redownload stalled; aborting", "initial getheaders (0) to peer="], timeout=10):
+            node.setmocktime(now + 121)
+
+        # Segments are only requested from outbound peers.
+        inbound.sync_with_ping()
+        assert not any(inbound.hashstops)
+
+        node.disconnect_p2ps()
+        node.setmocktime(0)
+        self.connect_nodes(0, 2)
+
     def run_test(self):
         self.test_chains_sync_when_long_enough()
 
         self.test_large_reorgs_can_succeed()
+
+        self.test_parallel_headers_redownload()
+
+        self.test_parallel_headers_redownload_abort()
 
         self.test_peerinfo_includes_headers_presync_height()
 
