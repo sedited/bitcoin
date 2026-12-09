@@ -728,14 +728,18 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
                         : 0.0;
                     const auto t_need = std::chrono::microseconds{static_cast<int64_t>(need_s * 1'000'000.0)};
 
-                    // Just-in-time hedging rule: launch only when our own delivery time reaches
-                    // the connector's need horizon (t_need <= our_eta) and the current owner's
-                    // remaining ETA is still worse by hedge_eta_ratio. Waiting while t_need >
-                    // our_eta leaves positive slack for the owner to deliver for free without
-                    // delaying tip connection, and automatically keeps idle fast peers focused
-                    // on the immediate frontier while busy peers (large our_eta) ignore healthy
-                    // pipelines.
-                    if (t_need <= our_eta) {
+                    // Just-in-time hedging rule:
+                    // - On the immediate frontier (h == first_inflight_height), launch when
+                    //   t_need <= our_eta (full queued ETA) if the owner is skipped, stalled,
+                    //   or streaming with remaining FIFO ETA > hedge_eta_ratio * our_eta.
+                    // - Behind the frontier (h > first_inflight_height), never fight our own
+                    //   placement on a healthy streaming peer: only hedge when the owner has
+                    //   skipped ahead or been silent past both recovery and hedge_eta_ratio *
+                    //   our_eta, and gate lookahead by SingleBlockEta rather than BatchBlockEta
+                    //   so a busy hedger's own 2s queue does not widen the lookahead window.
+                    const bool is_frontier = (h == first_inflight_height);
+                    const auto launch_horizon = is_frontier ? our_eta : SingleBlockEta(peer, slot_bytes);
+                    if (t_need <= launch_horizon) {
                         const auto owner_rtt = (owner_it != m_peers.end()) ? owner_it->second.rtt : DEFAULT_RTT;
                         bool skipped_ahead = false;
                         auto owner_quiet = elapsed;
@@ -759,19 +763,27 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
                                     const auto block_us = std::chrono::microseconds{
                                         static_cast<int64_t>(std::max(wire_us, static_cast<double>(std::max<int64_t>(owner_state.ewma_delivery_time.count(), 1))))
                                     };
-                                    // Give a healthy owner at least one RTT from request time before
-                                    // comparing its remaining FIFO queue against our_eta so small RTT
-                                    // differences between fast-tier peers do not cause instant duplicates.
-                                    if (elapsed >= owner_rtt) {
-                                        const auto expected_head = (delivered_since == 0 ? owner_rtt : std::chrono::microseconds{0}) + block_us;
-                                        const auto head_rem = (owner_quiet < expected_head)
-                                            ? (expected_head - owner_quiet)
-                                            : std::chrono::microseconds{0};
-                                        const auto fifo_rem = head_rem + std::chrono::microseconds{static_cast<int64_t>(remaining_ahead) * block_us.count()};
-                                        // Treat a peer as stalled once silent past both TCP loss recovery
-                                        // (4 * owner_rtt) and two of its own block intervals.
-                                        const auto stall_threshold = std::max(owner_rtt * 4, block_us * 2);
-                                        owner_rem = (owner_quiet >= stall_threshold) ? std::max(fifo_rem, owner_quiet) : fifo_rem;
+                                    // Treat a peer as stalled once silent past both TCP loss recovery
+                                    // (4 * owner_rtt) and two of its own block intervals.
+                                    const auto stall_threshold = std::max(owner_rtt * 4, block_us * 2);
+                                    const bool owner_stalled = (owner_quiet >= stall_threshold);
+                                    if (is_frontier) {
+                                        // Give a healthy owner at least one RTT from request time before
+                                        // comparing its remaining FIFO queue against our_eta so small RTT
+                                        // differences between fast-tier peers do not cause instant duplicates.
+                                        if (elapsed >= owner_rtt) {
+                                            const auto expected_head = (delivered_since == 0 ? owner_rtt : std::chrono::microseconds{0}) + block_us;
+                                            const auto head_rem = (owner_quiet < expected_head)
+                                                ? (expected_head - owner_quiet)
+                                                : std::chrono::microseconds{0};
+                                            const auto fifo_rem = head_rem + std::chrono::microseconds{static_cast<int64_t>(remaining_ahead) * block_us.count()};
+                                            owner_rem = owner_stalled ? std::max(fifo_rem, owner_quiet) : fifo_rem;
+                                        }
+                                    } else if (owner_stalled) {
+                                        // Behind the frontier, require actual silence duration (not normal
+                                        // FIFO queue depth) to exceed hedge_eta_ratio * our_eta so a brief
+                                        // response jitter pause cannot duplicate an entire healthy batch.
+                                        owner_rem = owner_quiet;
                                     }
                                 } else {
                                     // Unknown owner (no delivery samples yet): wait past TCP recovery and

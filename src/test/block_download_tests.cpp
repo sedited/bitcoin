@@ -915,4 +915,59 @@ BOOST_AUTO_TEST_CASE(tor_only_and_ultra_low_bandwidth_scaling)
     }
 }
 
+BOOST_AUTO_TEST_CASE(hedging_does_not_duplicate_healthy_non_frontier_pipeline)
+{
+    BlockDownloadConfig cfg = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false);
+    BlockDownloadScheduler sched{cfg};
+
+    // Reproduce the multi-fast-peer big-block steady state: peer 1 (~35 MB/s) and
+    // peer 2 (~18 MB/s) are both in the fast tier while tip drains at ~115 MB/s.
+    std::chrono::microseconds now{100s};
+    sched.AddPeer(1, /*is_temp_ibd_helper=*/false, now);
+    sched.AddPeer(2, /*is_temp_ibd_helper=*/false, now);
+    sched.UpdatePeerRtt(1, 30ms);
+    sched.UpdatePeerRtt(2, 30ms);
+    sched.UpdatePeerChain(1, 5000);
+    sched.UpdatePeerChain(2, 5000);
+
+    constexpr uint32_t BLOCK_1536K{1536 * 1024};
+    int h = 1;
+    for (int i = 0; i < 4; ++i) {
+        sched.RecordBlockRequested(1, h, now, BLOCK_1536K);
+        now += (i == 0 ? 30ms : 0ms) + 43ms;
+        sched.OnBlockReceived(1, h, BLOCK_1536K, now, /*stored=*/true);
+        ++h;
+    }
+    for (int i = 0; i < 4; ++i) {
+        sched.RecordBlockRequested(2, h, now, BLOCK_1536K);
+        now += (i == 0 ? 30ms : 0ms) + 85ms;
+        sched.OnBlockReceived(2, h, BLOCK_1536K, now, /*stored=*/true);
+        ++h;
+    }
+    // Establish fast tip-connection rate (~115 MB/s).
+    sched.AdvanceTip(h - 1, 8 * BLOCK_1536K, now);
+    now += 13ms;
+    sched.AdvanceTip(h, BLOCK_1536K, now);
+    ++h;
+
+    // Peer 1 holds frontier blocks [h..h+15] (~700 ms busy queue, so BatchBlockEta ~0.75s),
+    // and peer 2 holds a healthy 2s pipeline right behind them at [h+16..h+38].
+    const auto batch_t0 = now;
+    for (int i = 0; i < 16; ++i) {
+        sched.RecordBlockRequested(1, h + i, batch_t0, BLOCK_1536K);
+    }
+    for (int i = 16; i < 39; ++i) {
+        sched.RecordBlockRequested(2, h + i, batch_t0, BLOCK_1536K);
+    }
+
+    // Even after a brief 200 ms jitter pause (> 4 * owner_rtt = 120 ms, > 2 * 85 ms = 170 ms)
+    // where peer 2's tail fifo_rem (~2s) > 2 * peer 1's BatchBlockEta (~1.5s) and t_need
+    // (~0.25s) <= peer 1's BatchBlockEta (~0.75s), peer 1 must NOT hedge peer 2's healthy
+    // non-frontier pipeline and should request new NEEDED blocks instead.
+    auto sel = sched.SelectBlocksForPeer(1, 5000, 8, batch_t0 + 200ms);
+    BOOST_CHECK(sel.hedged_heights.empty());
+    BOOST_REQUIRE_EQUAL(sel.heights.size(), 8U);
+    BOOST_CHECK_EQUAL(sel.heights[0], h + 39);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
