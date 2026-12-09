@@ -262,4 +262,153 @@ BOOST_AUTO_TEST_CASE(system_clock_lagging_behind_chain_start)
     BOOST_CHECK_THROW(CreateState(), HeadersSyncState::SystemClockError);
 }
 
+BOOST_AUTO_TEST_CASE(presync_anchors_and_parallel_redownload)
+{
+    const auto& chain{FirstChain()};
+    HeadersSyncState hss{CreateState()};
+    BOOST_REQUIRE_EQUAL(hss.GetState(), State::PRESYNC);
+
+    for (size_t offset = 0; offset < chain.size(); offset += MAX_HEADERS_RESULTS) {
+        const size_t len{std::min<size_t>(MAX_HEADERS_RESULTS, chain.size() - offset)};
+        auto res{hss.ProcessNextHeaders(std::span{chain}.subspan(offset, len), len == MAX_HEADERS_RESULTS)};
+        BOOST_REQUIRE(res.success);
+    }
+    BOOST_REQUIRE_EQUAL(hss.GetState(), State::REDOWNLOAD);
+
+    const auto& anchors{hss.GetPresyncAnchors()};
+    // Anchors: genesis (0), 2000, 4000, ..., 14000, and final target (14999).
+    BOOST_REQUIRE_EQUAL(anchors.size(), 9U);
+    BOOST_CHECK_EQUAL(anchors.front(), genesis.GetHash());
+    BOOST_CHECK_EQUAL(anchors.back(), chain.back().GetHash());
+
+    NodeClock::time_point now{1000s};
+    ParallelHeadersRedownload par{anchors, now};
+    BOOST_REQUIRE_EQUAL(par.NumSegments(), 8U);
+    BOOST_CHECK(!par.Complete());
+
+    auto seg0{par.AssignSegment(/*peer_id=*/1, now)};
+    auto seg1{par.AssignSegment(/*peer_id=*/2, now)};
+    auto seg2{par.AssignSegment(/*peer_id=*/3, now)};
+    BOOST_REQUIRE(seg0 && seg1 && seg2);
+    BOOST_CHECK_EQUAL(seg0->index, 0U);
+    BOOST_CHECK_EQUAL(seg1->index, 1U);
+    BOOST_CHECK_EQUAL(seg2->index, 2U);
+    // Same peer cannot hold two segments concurrently.
+    BOOST_CHECK(!par.AssignSegment(/*peer_id=*/1, now));
+
+    // Peer 2 delivers segment 1 before peer 1 delivers segment 0: buffered until segment 0 arrives.
+    auto r1{par.SubmitHeaders(2, std::span{chain}.subspan(2000, 2000), now)};
+    BOOST_CHECK(r1.matched);
+    BOOST_CHECK(r1.valid);
+    BOOST_CHECK(r1.ready_headers.empty());
+    BOOST_CHECK(!par.Complete());
+
+    // Peer 1 sends a truncated segment 0: matched, rejected, released, and peer 1 excluded.
+    auto r0_bad{par.SubmitHeaders(1, std::span{chain}.subspan(0, 1999), now)};
+    BOOST_CHECK(r0_bad.matched);
+    BOOST_CHECK(!r0_bad.valid);
+    BOOST_CHECK(r0_bad.ready_headers.empty());
+    BOOST_CHECK(!par.AssignSegment(/*peer_id=*/1, now));
+
+    // Peer 2 picks up segment 0 and delivers valid headers, coalescing segments 0 and 1.
+    auto seg0_retry{par.AssignSegment(2, now)};
+    BOOST_REQUIRE(seg0_retry);
+    BOOST_CHECK_EQUAL(seg0_retry->index, 0U);
+    auto r0_ok{par.SubmitHeaders(2, std::span{chain}.subspan(0, 2000), now)};
+    BOOST_CHECK(r0_ok.matched);
+    BOOST_CHECK(r0_ok.valid);
+    BOOST_REQUIRE_EQUAL(r0_ok.ready_headers.size(), 4000U);
+    BOOST_CHECK_EQUAL(r0_ok.ready_headers.front().GetHash(), chain[0].GetHash());
+    BOOST_CHECK_EQUAL(r0_ok.ready_headers.back().GetHash(), chain[3999].GetHash());
+
+    // Peer 3 sends headers that don't start at any segment (e.g. an unrelated announcement):
+    // not treated as its reply, so segment 2 stays assigned to peer 3.
+    auto r2_other{par.SubmitHeaders(3, std::span{chain}.subspan(1, 2000), now)};
+    BOOST_CHECK(!r2_other.matched);
+    BOOST_CHECK(!par.AssignSegment(/*peer_id=*/3, now));
+
+    // Peer 4 picks up segment 3, then returns empty headers -> released and excluded.
+    auto seg3_released{par.AssignSegment(4, now)};
+    BOOST_REQUIRE(seg3_released);
+    BOOST_CHECK_EQUAL(seg3_released->index, 3U);
+    par.ReleasePeer(4, /*exclude_peer=*/true);
+    BOOST_CHECK(!par.AssignSegment(/*peer_id=*/4, now));
+
+    // Replies so far were instant, so the reclaim timeout is at its minimum. Just before it,
+    // segment 2 is still peer 3's, so peer 5 gets segment 3 instead.
+    now += ParallelHeadersRedownload::MIN_SEGMENT_TIMEOUT - 1s;
+    auto seg3{par.AssignSegment(5, now)};
+    BOOST_REQUIRE(seg3);
+    BOOST_CHECK_EQUAL(seg3->index, 3U);
+
+    // Once peer 3 has held segment 2 for MIN_SEGMENT_TIMEOUT, it is reclaimed and peer 3 excluded.
+    now += 1s;
+    auto seg2_reclaimed{par.AssignSegment(6, now)};
+    BOOST_REQUIRE(seg2_reclaimed);
+    BOOST_CHECK_EQUAL(seg2_reclaimed->index, 2U);
+    BOOST_CHECK(!par.AssignSegment(/*peer_id=*/3, now));
+
+    size_t accepted_count{r0_ok.ready_headers.size()};
+    auto r2{par.SubmitHeaders(6, std::span{chain}.subspan(4000, 2000), now)};
+    BOOST_REQUIRE(r2.matched && r2.valid);
+    accepted_count += r2.ready_headers.size();
+
+    // Peer 3's late reply for segment 2 is recognised, but no longer needed.
+    auto r2_late{par.SubmitHeaders(3, std::span{chain}.subspan(4000, 2000), now)};
+    BOOST_CHECK(r2_late.matched);
+    BOOST_CHECK(!r2_late.valid);
+    BOOST_CHECK(r2_late.ready_headers.empty());
+
+    auto r3{par.SubmitHeaders(5, std::span{chain}.subspan(6000, 2000), now)};
+    BOOST_REQUIRE(r3.matched && r3.valid);
+    accepted_count += r3.ready_headers.size();
+
+    // Peer 7's segment 4 is reclaimed and given to peer 8, but peer 7's late reply arrives
+    // first: it is accepted, and peer 8's reply is then no longer needed.
+    auto seg4{par.AssignSegment(7, now)};
+    BOOST_REQUIRE(seg4);
+    BOOST_CHECK_EQUAL(seg4->index, 4U);
+    now += ParallelHeadersRedownload::MIN_SEGMENT_TIMEOUT;
+    auto seg4_reclaimed{par.AssignSegment(8, now)};
+    BOOST_REQUIRE(seg4_reclaimed);
+    BOOST_CHECK_EQUAL(seg4_reclaimed->index, 4U);
+    auto r4_late{par.SubmitHeaders(7, std::span{chain}.subspan(8000, 2000), now)};
+    BOOST_REQUIRE(r4_late.matched && r4_late.valid);
+    accepted_count += r4_late.ready_headers.size();
+    auto r4_dup{par.SubmitHeaders(8, std::span{chain}.subspan(8000, 2000), now)};
+    BOOST_CHECK(r4_dup.matched);
+    BOOST_CHECK(!r4_dup.valid);
+
+    // Finish the remaining segments and verify every header arrives in exact chain order.
+    for (size_t idx = 5; idx < par.NumSegments(); ++idx) {
+        auto seg{par.AssignSegment(10 + static_cast<NodeId>(idx), now)};
+        BOOST_REQUIRE(seg);
+        BOOST_CHECK_EQUAL(seg->index, idx);
+        const size_t start_off{idx * HeadersSyncState::ANCHOR_STRIDE};
+        const size_t seg_len{std::min<size_t>(HeadersSyncState::ANCHOR_STRIDE, chain.size() - start_off)};
+        auto res{par.SubmitHeaders(10 + static_cast<NodeId>(idx), std::span{chain}.subspan(start_off, seg_len), now)};
+        BOOST_REQUIRE(res.matched && res.valid);
+        accepted_count += res.ready_headers.size();
+        BOOST_CHECK_EQUAL(par.Complete(), idx + 1 == par.NumSegments());
+    }
+    BOOST_CHECK(par.Complete());
+    BOOST_CHECK_EQUAL(accepted_count, chain.size());
+}
+
+BOOST_AUTO_TEST_CASE(parallel_redownload_reclaim_timeout_follows_fastest_reply)
+{
+    const auto& chain{FirstChain()};
+    const std::vector<uint256> anchors{genesis.GetHash(), chain[1999].GetHash(), chain[3999].GetHash(), chain[5999].GetHash()};
+    const NodeClock::time_point start{1000s};
+    ParallelHeadersRedownload par{anchors, start};
+    BOOST_CHECK_EQUAL(par.AssignSegment(/*peer_id=*/1, start).value().index, 0U);
+    BOOST_CHECK_EQUAL(par.AssignSegment(/*peer_id=*/2, start).value().index, 1U);
+    BOOST_REQUIRE(par.SubmitHeaders(2, std::span{chain}.subspan(2000, 2000), start + 1s).valid);
+    BOOST_CHECK_EQUAL(par.AssignSegment(/*peer_id=*/3, start + 1s).value().index, 2U);
+
+    // The fastest reply took 1s, so peer 1 keeps segment 0 for 8s.
+    BOOST_CHECK(!par.AssignSegment(/*peer_id=*/4, start + 8s - 1ms));
+    BOOST_CHECK_EQUAL(par.AssignSegment(/*peer_id=*/4, start + 8s).value().index, 0U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

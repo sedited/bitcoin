@@ -14,9 +14,14 @@
 #include <uint256.h>
 #include <util/bitdeque.h>
 #include <util/hasher.h>
+#include <util/time.h>
 
+#include <algorithm>
 #include <deque>
+#include <optional>
+#include <span>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 // A compressed CBlockHeader, which leaves out the prevhash
@@ -134,6 +139,18 @@ public:
 
     /** Return the amount of work in the chain received during the PRESYNC phase. */
     arith_uint256 GetPresyncWork() const { return m_current_chain_work; }
+
+    static constexpr size_t ANCHOR_STRIDE{2000};
+    static constexpr size_t MAX_PRESYNC_ANCHORS{1024};
+
+    /** Return the hashes recorded every ANCHOR_STRIDE headers during PRESYNC, ending with the
+     *  header that reached minimum_required_work. Empty if MAX_PRESYNC_ANCHORS was reached, as
+     *  the recorded hashes may then not cover the whole chain. */
+    std::span<const uint256> GetPresyncAnchors() const
+    {
+        if (m_presync_anchors.size() >= MAX_PRESYNC_ANCHORS) return {};
+        return m_presync_anchors;
+    }
 
     /** Construct a HeadersSyncState object representing a headers sync via this
      *  download-twice mechanism).
@@ -286,6 +303,86 @@ private:
 
     /** Current state of our headers sync. */
     State m_download_state{State::PRESYNC};
+
+    /** Bounded 256-bit anchor hashes recorded every ANCHOR_STRIDE headers during PRESYNC. */
+    std::vector<uint256> m_presync_anchors;
+};
+
+/**
+ * Coordinates parallel REDOWNLOAD of anchored PRESYNC header segments across multiple peers.
+ *
+ * Each segment is bounded at both ends by 256-bit block hashes recorded during PRESYNC.
+ * Memory is bounded by only dispatching segments within MAX_INFLIGHT_WINDOW of the next
+ * unaccepted segment index.
+ *
+ * A segment is reassigned once its peer has taken 8x the fastest reply seen so far (clamped
+ * to [MIN_SEGMENT_TIMEOUT, SEGMENT_TIMEOUT]), so a slow peer holding the oldest segment
+ * cannot repeatedly stall the window while faster peers wait.
+ */
+class ParallelHeadersRedownload
+{
+public:
+    static constexpr size_t MAX_INFLIGHT_WINDOW{16};
+    static constexpr std::chrono::seconds MIN_SEGMENT_TIMEOUT{2};
+    static constexpr std::chrono::seconds SEGMENT_TIMEOUT{15};
+    static constexpr std::chrono::seconds MAX_IDLE_TIMEOUT{60};
+
+    struct SegmentAssignment {
+        size_t index{0};
+        uint256 start;
+        uint256 end;
+    };
+
+    struct SubmitResult {
+        //! The headers start at a segment's start anchor, so they are a reply to a segment request.
+        bool matched{false};
+        //! The segment was still needed, and the headers end at its end anchor and were accepted.
+        bool valid{false};
+        //! Headers now contiguous from the start of the redownload, in height order.
+        std::vector<CBlockHeader> ready_headers;
+    };
+
+    explicit ParallelHeadersRedownload(std::span<const uint256> anchors,
+                                       NodeClock::time_point started_at = NodeClock::now());
+
+    bool Complete() const { return m_next_to_accept >= m_segments.size(); }
+    bool TimedOut(NodeClock::time_point now) const { return !Complete() && now >= m_last_progress_at + MAX_IDLE_TIMEOUT; }
+    size_t NumSegments() const { return m_segments.size(); }
+
+    /** Assign the next available segment within the bounded reorder window to `peer_id`. */
+    std::optional<SegmentAssignment> AssignSegment(NodeId peer_id, NodeClock::time_point now);
+
+    /**
+     * Verify and record continuous, PoW-checked headers from `peer_id`, draining any ready prefix.
+     * Assumes the caller has already verified `headers` are continuous and satisfy PoW.
+     * Headers for a segment are accepted from any peer, so a late reply from a peer whose
+     * segment was reassigned still counts if the segment is still needed.
+     */
+    SubmitResult SubmitHeaders(NodeId peer_id, std::span<const CBlockHeader> headers, NodeClock::time_point now = NodeClock::now());
+
+    /** Release any in-flight segment assigned to `peer_id`, optionally excluding it from further assignments. */
+    void ReleasePeer(NodeId peer_id, bool exclude_peer = false);
+
+private:
+    struct Segment {
+        uint256 start;
+        uint256 end;
+        NodeId peer{-1};
+        NodeClock::time_point assigned_at{};
+        std::vector<CBlockHeader> headers{};
+    };
+
+    size_t WindowEnd() const { return std::min(m_segments.size(), m_next_to_accept + MAX_INFLIGHT_WINDOW); }
+    NodeClock::duration SegmentTimeout() const
+    {
+        return std::clamp<NodeClock::duration>(8 * m_fastest_reply, MIN_SEGMENT_TIMEOUT, SEGMENT_TIMEOUT);
+    }
+
+    NodeClock::duration m_fastest_reply{SEGMENT_TIMEOUT};
+    NodeClock::time_point m_last_progress_at;
+    std::vector<Segment> m_segments;
+    std::unordered_set<NodeId> m_excluded_peers;
+    size_t m_next_to_accept{0};
 };
 
 #endif // BITCOIN_HEADERSSYNC_H
