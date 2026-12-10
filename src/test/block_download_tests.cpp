@@ -47,7 +47,7 @@ BOOST_AUTO_TEST_CASE(config_for_node)
     BOOST_CHECK_EQUAL(mid_node.max_peer_inflight_blocks, 256);
 
     const auto high_node = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false);
-    BOOST_CHECK_EQUAL(high_node.window_blocks, 4096);
+    BOOST_CHECK_EQUAL(high_node.window_blocks, 8192);
     BOOST_CHECK_EQUAL(high_node.max_ahead_bytes, 2048_MiB);
     BOOST_CHECK_EQUAL(high_node.max_global_inflight_bytes, 1024_MiB);
     BOOST_CHECK_EQUAL(high_node.max_peer_inflight_bytes, 512_MiB);

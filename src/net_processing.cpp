@@ -1105,6 +1105,7 @@ private:
     const CBlockIndex* m_ibd_sched_tip GUARDED_BY(cs_main){nullptr};
     const CBlockIndex* m_ibd_window_header GUARDED_BY(cs_main){nullptr};
     int m_ibd_window_base GUARDED_BY(cs_main){0};
+    int m_ibd_window_valid_end GUARDED_BY(cs_main){0};
     std::vector<const CBlockIndex*> m_ibd_window_index GUARDED_BY(cs_main);
 
     bool IsInActiveDownloadWindow(const CBlockIndex* pindex) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -1666,14 +1667,42 @@ bool PeerManagerImpl::SyncBlockDownloadWindow(std::chrono::microseconds now)
         const int base{active_tip->nHeight + 1};
         const int end_h{std::min(best_header->nHeight, active_tip->nHeight + m_block_download_scheduler.Config().window_blocks + 1)};
         const int count{end_h - base + 1};
-        m_ibd_window_index.resize(count);
-        const CBlockIndex* walk{best_header->GetAncestor(end_h)};
-        for (int i = count - 1; i >= 0; --i) {
-            m_ibd_window_index[i] = walk;
-            walk = walk->pprev;
+        const int prev_base{m_ibd_window_base};
+        const int prev_end{m_ibd_window_index.empty() ? -1 : prev_base + static_cast<int>(m_ibd_window_index.size()) - 1};
+        int valid_scan_start{0};
+        if (m_ibd_window_header == best_header && !m_ibd_window_index.empty() &&
+            base >= prev_base && base <= prev_end) {
+            const int shift{base - prev_base};
+            const int keep{std::min(count, prev_end - base + 1)};
+            if (shift > 0 && keep > 0) {
+                std::move(m_ibd_window_index.begin() + shift, m_ibd_window_index.begin() + shift + keep, m_ibd_window_index.begin());
+            }
+            m_ibd_window_index.resize(count);
+            if (count > keep) {
+                const CBlockIndex* walk{best_header->GetAncestor(end_h)};
+                for (int i = count - 1; i >= keep; --i) {
+                    m_ibd_window_index[i] = walk;
+                    walk = walk->pprev;
+                }
+            }
+            if (m_ibd_window_valid_end >= base - 1 && m_ibd_window_valid_end <= end_h) {
+                valid_scan_start = std::max(0, m_ibd_window_valid_end - base + 1);
+            }
+        } else {
+            m_ibd_window_index.resize(count);
+            const CBlockIndex* walk{best_header->GetAncestor(end_h)};
+            for (int i = count - 1; i >= 0; --i) {
+                m_ibd_window_index[i] = walk;
+                walk = walk->pprev;
+            }
         }
         m_ibd_window_base = base;
         m_ibd_window_header = best_header;
+        m_ibd_window_valid_end = base + valid_scan_start - 1;
+        for (int i = valid_scan_start; i < count; ++i) {
+            if (!m_ibd_window_index[i]->IsValid(BLOCK_VALID_TREE)) break;
+            m_ibd_window_valid_end = base + i;
+        }
     }
     return !m_ibd_window_index.empty();
 }
@@ -1739,16 +1768,18 @@ bool PeerManagerImpl::SelectIBDBlocksFromScheduler(
         : 0};
     m_block_download_scheduler.UpdatePeerChain(peer.m_id, peer_best_height, CanServeBlocks(peer), min_avail);
 
-    // Cap peer_best_height before any invalid tree entry or SegWit block unsupported by this peer.
+    // Cap peer_best_height before any invalid tree entry (cached) or SegWit block unsupported by this peer.
     const bool can_witness{CanServeWitnesses(peer)};
-    int effective_best_height{peer_best_height};
-    const int check_end{std::min(peer_best_height, m_ibd_window_base + static_cast<int>(m_ibd_window_index.size()) - 1)};
-    for (int h = m_ibd_window_base; h <= check_end; ++h) {
-        const CBlockIndex* pindex{m_ibd_window_index[h - m_ibd_window_base]};
-        if (!pindex->IsValid(BLOCK_VALID_TREE) ||
-            (!can_witness && DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_SEGWIT))) {
-            effective_best_height = h - 1;
-            break;
+    const int window_last{m_ibd_window_base + static_cast<int>(m_ibd_window_index.size()) - 1};
+    int effective_best_height{(m_ibd_window_valid_end < window_last) ? std::min(peer_best_height, m_ibd_window_valid_end) : peer_best_height};
+    if (!can_witness) {
+        const int check_end{std::min(effective_best_height, window_last)};
+        for (int h = m_ibd_window_base; h <= check_end; ++h) {
+            const CBlockIndex* pindex{m_ibd_window_index[h - m_ibd_window_base]};
+            if (DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_SEGWIT)) {
+                effective_best_height = h - 1;
+                break;
+            }
         }
     }
     if (effective_best_height <= active_tip->nHeight) return true;
@@ -6972,7 +7003,7 @@ void PeerManagerImpl::RotateSlowIBDHelpersLocked()
     });
     if (temp_helpers.empty()) return;
 
-    for (const node::PeerId slow_id : m_block_download_scheduler.SelectSlowTempPeersToRotate(temp_helpers, current_us)) {
+    for (const node::PeerId slow_id : m_block_download_scheduler.SelectSlowTempPeersToRotate(temp_helpers, current_us, /*max_concurrent=*/16)) {
         // SelectSlowTempPeersToRotate() drains busy helpers before returning them
         // (or allows disconnect once the drain grace period expires on a wedged peer).
         m_connman.ForNode(slow_id, [&](CNode* pnode) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {

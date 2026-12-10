@@ -18,8 +18,8 @@ constexpr double MIN_EST_BLOCK_BYTES{256.0};
 constexpr double MAX_REASONABLE_BPS{2.0 * 1024.0 * 1024.0 * 1024.0}; // 2 GiB/s cap for zero-clock bursts
 constexpr std::chrono::microseconds TEMP_PEER_ROTATE_MIN_AGE{std::chrono::seconds{15}};
 constexpr std::chrono::microseconds TEMP_PEER_SILENT_ROTATE_AGE{std::chrono::seconds{10}};
-constexpr std::chrono::microseconds TEMP_PEER_DRAIN_GRACE{std::chrono::seconds{10}};
-constexpr double TEMP_PEER_SLOW_RATIO{0.25};
+constexpr std::chrono::microseconds TEMP_PEER_DRAIN_GRACE{std::chrono::seconds{8}};
+constexpr double TEMP_PEER_SLOW_RATIO{0.16};
 constexpr uint32_t MIN_SILENT_DROPS{4};
 constexpr double SILENT_DROP_EWMA_ALPHA{1.0 / 32.0};
 } // namespace
@@ -37,7 +37,7 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool 
         // so small caches preserve Bitcoin Core's 1024-block window and large caches
         // keep per-pass ring scans bounded.
         const uint64_t target_blocks{cfg.max_ahead_bytes / (256 * 1024)};
-        cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, 1024, 4096));
+        cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, 1024, 8192));
     }
 
     const uint64_t cache_ref{block_cache_bytes == 0 ? uint64_t{64_MiB} : static_cast<uint64_t>(block_cache_bytes)};
@@ -87,6 +87,8 @@ void BlockDownloadScheduler::SetConfig(BlockDownloadConfig config)
     }
     m_ring = std::move(new_ring);
     m_ring_mask = new_mask;
+    m_first_unstored_height = m_tip_height + 1;
+    m_prefix_stored_bytes = 0;
 }
 
 BlockDownloadScheduler::Slot& BlockDownloadScheduler::SlotForHeight(int height)
@@ -267,9 +269,18 @@ void BlockDownloadScheduler::AdvanceTip(int new_tip_height, uint64_t connected_b
 
     for (int h = m_tip_height + 1; h <= clear_end; ++h) {
         Slot& slot = SlotForHeight(h);
-        if (slot.height == h) ClearSlot(slot);
+        if (slot.height == h) {
+            if (h < m_first_unstored_height) {
+                m_prefix_stored_bytes = (m_prefix_stored_bytes >= slot.est_bytes) ? (m_prefix_stored_bytes - slot.est_bytes) : 0;
+            }
+            ClearSlot(slot);
+        }
     }
     m_tip_height = new_tip_height;
+    if (m_first_unstored_height <= m_tip_height) {
+        m_first_unstored_height = m_tip_height + 1;
+        m_prefix_stored_bytes = 0;
+    }
 }
 
 void BlockDownloadScheduler::ResetTip(int new_tip_height)
@@ -279,6 +290,8 @@ void BlockDownloadScheduler::ResetTip(int new_tip_height)
     }
     m_tip_height = new_tip_height;
     m_last_tip_advance_at = std::chrono::microseconds{0};
+    m_first_unstored_height = new_tip_height + 1;
+    m_prefix_stored_bytes = 0;
 }
 
 void BlockDownloadScheduler::MarkBlockStored(int height, uint64_t block_bytes, std::chrono::microseconds now)
@@ -321,6 +334,8 @@ void BlockDownloadScheduler::MarkBlockStored(int height, uint64_t block_bytes, s
     slot.state = SlotState::STORED;
     if (block_bytes > 0) {
         slot.est_bytes = static_cast<uint32_t>(std::min<uint64_t>(block_bytes, std::numeric_limits<uint32_t>::max()));
+    } else if (slot.est_bytes == 0) {
+        slot.est_bytes = static_cast<uint32_t>(std::clamp<double>(m_avg_block_bytes, MIN_EST_BLOCK_BYTES, static_cast<double>(std::numeric_limits<uint32_t>::max())));
     }
 }
 
@@ -352,6 +367,10 @@ void BlockDownloadScheduler::RecordBlockRequested(PeerId id, int height, std::ch
     const uint32_t bytes = est_bytes > 0
         ? est_bytes
         : static_cast<uint32_t>(std::clamp<double>(m_avg_block_bytes, MIN_EST_BLOCK_BYTES, static_cast<double>(std::numeric_limits<uint32_t>::max())));
+
+    if (m_first_download_at == std::chrono::microseconds{0} && now > std::chrono::microseconds{0}) {
+        m_first_download_at = now;
+    }
 
     if (slot.num_owners < slot.owners.size()) {
         if (peer.on_wire_blocks == 0) {
@@ -665,7 +684,7 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
     const int window_end = std::min(peer_best_height, m_tip_height + m_config.window_blocks);
     int effective_window_end = window_end;
 
-    uint64_t ahead_bytes = 0;
+    uint64_t ahead_bytes = m_prefix_stored_bytes;
     int selected_blocks = 0;
     PeerId first_inflight_owner = -1;
     int first_inflight_height = -1;
@@ -679,7 +698,14 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
         return true;
     };
 
-    for (int h = m_tip_height + 1; h <= window_end; ++h) {
+    // Advance the cached contiguous STORED prefix so repeated scans skip already-stored
+    // blocks in O(1) while preserving exact ahead_bytes accounting.
+    const int scan_start = std::max(m_tip_height + 1, m_first_unstored_height);
+    if (scan_start > m_tip_height + 1 && m_config.max_ahead_bytes > 0 && ahead_bytes >= m_config.max_ahead_bytes) {
+        return result;
+    }
+
+    for (int h = scan_start; h <= window_end; ++h) {
         if (m_config.max_ahead_bytes > 0 && ahead_bytes >= m_config.max_ahead_bytes) {
             effective_window_end = h - 1;
             break;
@@ -695,6 +721,13 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
         const int blocks_ahead = h - m_tip_height - 1;
 
         if (slot.state == SlotState::STORED || slot.state == SlotState::RECEIVED) {
+            if (slot.state == SlotState::STORED && h == m_first_unstored_height) {
+                if (slot.est_bytes == 0) {
+                    slot.est_bytes = static_cast<uint32_t>(std::min<uint64_t>(est_block, std::numeric_limits<uint32_t>::max()));
+                }
+                m_prefix_stored_bytes += slot.est_bytes;
+                ++m_first_unstored_height;
+            }
             ahead_bytes += slot_bytes;
             continue;
         }
@@ -926,7 +959,7 @@ std::vector<PeerId> BlockDownloadScheduler::SelectSlowTempPeersToRotate(std::spa
         }
     }
 
-    if (known_fast_peers == 0 || best_peer_bps <= 0.0) return to_disconnect;
+    if (known_fast_peers == 0 || best_peer_bps <= 0.0 || m_first_download_at == std::chrono::microseconds{0}) return to_disconnect;
 
     // Account live on-wire time and compute the reference fast-tier goodput across all
     // active peers over the same rolling window so comparisons stay dimensionless across
@@ -960,14 +993,17 @@ std::vector<PeerId> BlockDownloadScheduler::SelectSlowTempPeersToRotate(std::spa
         const PeerState& peer = it->second;
         if (!peer.is_temp_ibd_helper || peer.draining_for_rotation) continue;
 
+        // Measure age from when block download actually started so helpers that
+        // connected during header sync are not immediately evicted as silent.
+        const auto age_base = std::max(peer.connected_at, m_first_download_at);
         if (peer.samples == 0) {
-            if (now >= peer.connected_at + silent_window) {
+            if (now >= age_base + silent_window) {
                 candidates.push_back(SlowCandidate{id, 0.0});
             }
             continue;
         }
 
-        if (now < peer.connected_at + rotate_window) continue;
+        if (now < age_base + rotate_window) continue;
 
         const double goodput = (peer.best_height <= m_tip_height) ? 0.0 : PeerGoodputBps(peer, now);
         if (goodput <= slow_threshold_bps) {

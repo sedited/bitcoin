@@ -2980,7 +2980,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         bool anchor = false;
         bool fFeeler = false;
         bool temp_ibd_helper = false;
-        static constexpr int MAX_CONCURRENT_IBD_DIALS{32};
+        static constexpr int MAX_CONCURRENT_IBD_DIALS{64};
         int temp_ibd_batch_limit{0};
         std::optional<Network> preferred_net;
 
@@ -4134,7 +4134,7 @@ bool CConnman::Start(CScheduler& scheduler, const Options& connOptions)
     // than a fixed 4-shard ceiling so many-core 10G/100G hosts scale BIP324 I/O without
     // spawning idle shards past outbound IBD connection concurrency.
     const size_t outbound_slots{static_cast<size_t>(std::max(1, m_max_outbound_full_relay + m_max_outbound_block_relay + m_max_ibd_block_relay))};
-    const size_t num_io_shards{std::clamp<size_t>(static_cast<size_t>(std::max(1, GetNumCores() / 4)), 1, outbound_slots)};
+    const size_t num_io_shards{std::clamp<size_t>(static_cast<size_t>(std::max(1, GetNumCores() / 3)), 1, outbound_slots)};
     m_io_shards.clear();
     m_io_shards.reserve(num_io_shards);
     for (size_t i = 0; i < num_io_shards; ++i) {

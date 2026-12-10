@@ -286,6 +286,9 @@ private:
     uint64_t m_global_inflight_bytes{0};
     uint64_t m_total_delivered_bytes{0};
     uint64_t m_total_hedged_bytes{0};
+    std::chrono::microseconds m_first_download_at{0};
+    int m_first_unstored_height{1};
+    uint64_t m_prefix_stored_bytes{0};
 };
 
 } // namespace node
