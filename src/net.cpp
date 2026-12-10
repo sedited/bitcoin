@@ -4157,7 +4157,7 @@ bool CConnman::Start(CScheduler& scheduler, const Options& connOptions)
     // than a fixed 4-shard ceiling so many-core 10G/100G hosts scale BIP324 I/O without
     // spawning idle shards past outbound IBD connection concurrency.
     const size_t outbound_slots{static_cast<size_t>(std::max(1, m_max_outbound_full_relay + m_max_outbound_block_relay + m_max_ibd_block_relay))};
-    const size_t num_io_shards{std::clamp<size_t>(static_cast<size_t>(std::max(1, GetNumCores() / 3)), 1, outbound_slots)};
+    const size_t num_io_shards{std::clamp<size_t>(std::min<size_t>(64, static_cast<size_t>(std::max(1, (GetNumCores() * 2) / 3))), 1, outbound_slots)};
     m_io_shards.clear();
     m_io_shards.reserve(num_io_shards);
     for (size_t i = 0; i < num_io_shards; ++i) {

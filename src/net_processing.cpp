@@ -2619,10 +2619,10 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman,
         m_txreconciliation = std::make_unique<TxReconciliationTracker>(TXRECONCILIATION_VERSION);
     }
     // No threads where the connect pool has fewer than two workers: every block stays on the message handler.
-    // On many-core hosts, scale the receive pool with connect workers (up to 16) so 10G+ IBD
+    // On many-core hosts, scale the receive pool with connect workers (up to 24) so 10G+ IBD
     // block deserialization and disk writes do not saturate a fixed 5-thread pool.
     if (!m_opts.blocks_on_message_handler && m_chainman.m_connect_pool->WorkersCount() >= 2) {
-        const int recv_threads{std::clamp<int>(static_cast<int>(m_chainman.m_connect_pool->WorkersCount()) / 4, RECEIVE_THREADS, 16)};
+        const int recv_threads{std::clamp<int>(static_cast<int>(m_chainman.m_connect_pool->WorkersCount()) / 4, RECEIVE_THREADS, 24)};
         m_receive_pool->Start(recv_threads);
     }
 }
@@ -7005,8 +7005,8 @@ void PeerManagerImpl::RotateSlowIBDHelpersLocked()
     if (temp_helpers.empty()) return;
 
     const int helper_target{m_connman.GetIBDBlockRelayTarget()};
-    const bool allow_slow_rotation{helper_target <= 0 || temp_helpers.size() >= static_cast<size_t>((helper_target * 7) / 8)};
-    for (const node::PeerId slow_id : m_block_download_scheduler.SelectSlowTempPeersToRotate(temp_helpers, current_us, /*max_concurrent=*/8, allow_slow_rotation)) {
+    const bool allow_slow_rotation{helper_target <= 0 || temp_helpers.size() >= static_cast<size_t>((helper_target * 13) / 16)};
+    for (const node::PeerId slow_id : m_block_download_scheduler.SelectSlowTempPeersToRotate(temp_helpers, current_us, /*max_concurrent=*/16, allow_slow_rotation)) {
         // SelectSlowTempPeersToRotate() drains busy helpers before returning them
         // (or allows disconnect once the drain grace period expires on a wedged peer).
         m_connman.ForNode(slow_id, [&](CNode* pnode) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
