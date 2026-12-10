@@ -4098,6 +4098,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
                 LogDebug(BCLog::NET, "Parallel headers redownload complete (%u segments)\n",
                          m_parallel_headers_redownload->NumSegments());
                 EndParallelHeadersRedownload();
+                m_connman.WakeMessageHandler();
             } else {
                 parallel_redownload_active = true;
                 if (parallel_result.matched && parallel_result.valid) {
@@ -7487,10 +7488,12 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         }
 
         if (!state.fSyncStarted && CanServeBlocks(peer) && !m_chainman.m_blockman.LoadingBlocks()) {
-            // During low-work initial headers PRESYNC, race up to 6 preferred outbound peers
+            // During low-work initial headers PRESYNC, race up to 8 preferred outbound peers
             // concurrently so a silent, slow, or high-RTT first peer cannot stall startup before
-            // ParallelHeadersRedownload takes over. After reaching MinimumChainWork, stick to a
-            // single sync peer unless a much lower-RTT preferred peer can join or we're close to today.
+            // ParallelHeadersRedownload takes over. Once MinimumChainWork is met and parallel
+            // redownload is complete, immediately send initial getheaders to all preferred outbound
+            // peers so the remaining tail to tip finishes via the fastest peer and all helpers
+            // populate pindexBestKnownBlock without stalling behind a single slow sync peer.
             static constexpr int MAX_INITIAL_PRESYNC_PEERS{8};
             const bool allow_presync_race{
                 !m_parallel_headers_redownload &&
@@ -7517,7 +7520,12 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                     }
                 }
             }
-            if ((nSyncStarted == 0 && sync_blocks_and_headers_from_peer) || allow_presync_race || allow_low_rtt_join || m_chainman.m_best_header->Time() > NodeClock::now() - 24h) {
+            const bool post_min_work_sync{
+                !m_parallel_headers_redownload &&
+                sync_blocks_and_headers_from_peer &&
+                m_chainman.MinimumChainWork() > 0 &&
+                m_chainman.m_best_header->nChainWork >= m_chainman.MinimumChainWork()};
+            if ((nSyncStarted == 0 && sync_blocks_and_headers_from_peer) || allow_presync_race || allow_low_rtt_join || post_min_work_sync || m_chainman.m_best_header->Time() > NodeClock::now() - 24h) {
                 const CBlockIndex* pindexStart = m_chainman.m_best_header;
                 /* If possible, start at the block preceding the currently
                    best known header.  This ensures that we always get a
