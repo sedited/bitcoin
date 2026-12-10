@@ -294,6 +294,7 @@ private:
     uint64_t m_total_hedged_bytes{0};
     std::chrono::microseconds m_first_download_at{0};
     int m_first_unstored_height{1};
+    int m_highest_populated_height{0};
     uint64_t m_prefix_stored_bytes{0};
     // Cached prefix of contiguous non-NEEDED (STORED/RECEIVED/IN_FLIGHT) slots starting
     // at m_tip_height + 1, invalidated on slot-state or byte-estimate mutations. Lets

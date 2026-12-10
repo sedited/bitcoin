@@ -39,12 +39,17 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool 
             block_cache_bytes >= 1024_MiB
                 ? static_cast<uint64_t>(block_cache_bytes) * 8
                 : static_cast<uint64_t>(block_cache_bytes) * 4);
-        // Derive the height ring size continuously from max_ahead_bytes at a 256 KiB
-        // baseline block size instead of a fixed step ladder, bounded to [1024, 32768]
-        // so small caches preserve Bitcoin Core's 1024-block window while high-RAM hosts
-        // can pipeline 256+ peers across tiny early-chain blocks without hitting the wall.
-        const uint64_t target_blocks{cfg.max_ahead_bytes / (256 * 1024)};
-        cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, 1024, 32768));
+        // Size the download window primarily by total bytes (max_ahead_bytes) rather than a
+        // small fixed block count. High-RAM nodes (>= 512 MiB BlockCache) allocate a generous
+        // ring ceiling (up to 131,072 slots = max_ahead_bytes / 64 KiB) so tiny early-chain
+        // blocks (215 B - 20 KiB) can pipeline across 256+ peers without artificial block-count
+        // stalls, while max_ahead_bytes automatically tightens the active window to ~4k-6k
+        // blocks once 1.5-2.2 MiB blocks arrive. Smaller caches keep a compact ring ceiling.
+        const uint64_t target_blocks{block_cache_bytes >= 512_MiB
+            ? (cfg.max_ahead_bytes / (64 * 1024))
+            : (cfg.max_ahead_bytes / (256 * 1024))};
+        const uint64_t max_window_blocks{block_cache_bytes >= 512_MiB ? uint64_t{131072} : uint64_t{16384}};
+        cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, 1024, max_window_blocks));
         if (block_cache_bytes >= 512_MiB) {
             // Shorter per-peer FIFO queue (1.0s instead of 1.5s) keeps high-speed peers
             // 10-50x RTT pipeline-saturated while making frontier hedges trigger and land
@@ -105,6 +110,7 @@ void BlockDownloadScheduler::SetConfig(BlockDownloadConfig config)
     m_ring = std::move(new_ring);
     m_ring_mask = new_mask;
     m_first_unstored_height = m_tip_height + 1;
+    m_highest_populated_height = std::min(m_highest_populated_height, keep_end);
     m_prefix_stored_bytes = 0;
     InvalidateScanCache();
     InvalidateDrainCache();
@@ -133,6 +139,9 @@ BlockDownloadScheduler::Slot& BlockDownloadScheduler::EnsureSlot(int height)
         slot.est_bytes = 0;
         slot.num_owners = 0;
         slot.received_from = -1;
+    }
+    if (height > m_highest_populated_height) {
+        m_highest_populated_height = height;
     }
     return slot;
 }
@@ -208,7 +217,7 @@ void BlockDownloadScheduler::RemovePeer(PeerId id)
     const auto it = m_peers.find(id);
     if (it == m_peers.end()) return;
 
-    const int end_h = m_tip_height + m_config.window_blocks;
+    const int end_h = std::min(m_tip_height + m_config.window_blocks, m_highest_populated_height);
     for (int h = m_tip_height + 1; h <= end_h; ++h) {
         Slot& slot = SlotForHeight(h);
         if (slot.height != h) continue;
@@ -319,6 +328,9 @@ void BlockDownloadScheduler::AdvanceTip(int new_tip_height, uint64_t connected_b
         }
     }
     m_tip_height = new_tip_height;
+    if (m_highest_populated_height < m_tip_height) {
+        m_highest_populated_height = m_tip_height;
+    }
     if (m_first_unstored_height <= m_tip_height) {
         m_first_unstored_height = m_tip_height + 1;
         m_prefix_stored_bytes = 0;
@@ -344,6 +356,7 @@ void BlockDownloadScheduler::ResetTip(int new_tip_height)
     m_tip_height = new_tip_height;
     m_last_tip_advance_at = std::chrono::microseconds{0};
     m_first_unstored_height = new_tip_height + 1;
+    m_highest_populated_height = new_tip_height;
     m_prefix_stored_bytes = 0;
     InvalidateScanCache();
     InvalidateDrainCache();
@@ -619,7 +632,7 @@ double BlockDownloadScheduler::PeerBandwidthBps(const PeerState& peer) const
     // it 400+ frontier blocks while keeping tiny early-chain blocks unthrottled.
     const auto active = peer.prev_window_active + peer.cur_window_active;
     const uint64_t bytes = peer.prev_window_bytes + peer.cur_window_bytes;
-    if (m_avg_block_bytes >= 64.0 * 1024.0 && peer.samples >= 4 && active >= std::chrono::seconds{1} && bytes > 0) {
+    if (m_avg_block_bytes >= 64.0 * 1024.0 && peer.samples >= 4 && active >= std::chrono::milliseconds{500} && bytes > 0) {
         const double goodput_bps = (static_cast<double>(bytes) * 1'000'000.0) / static_cast<double>(active.count());
         bps = std::min(bps, std::max(goodput_bps * 1.5, 1.0));
     }
@@ -693,13 +706,40 @@ int BlockDownloadScheduler::ComputePeerBlockBudget(PeerId id) const
 
     const auto pipeline = std::max(m_config.target_pipeline_time, peer.rtt * 2);
     int64_t per_block_us = std::max<int64_t>(peer.ewma_delivery_time.count(), 1);
-    if (m_avg_block_bytes >= 64.0 * 1024.0) {
+    int max_blocks = m_config.max_peer_inflight_blocks;
+    const bool large_blocks = (m_avg_block_bytes >= 64.0 * 1024.0);
+    if (large_blocks) {
         const double bps = PeerBandwidthBps(peer);
         const int64_t byte_block_us = (bps > 0.0) ? static_cast<int64_t>((m_avg_block_bytes * 1'000'000.0) / bps) : 1;
         per_block_us = std::max(per_block_us, byte_block_us);
+        if (!m_drain_cache_valid) {
+            double d1, d2, d3;
+            int i1;
+            std::chrono::microseconds t1, t2;
+            ComputeDrainRates(d1, d2, d3, i1, t1, t2);
+        }
+        // In a multi-peer pool with substantial blocks (>= 64 KiB), cap any single peer's
+        // block count at 128 (~192 MiB at 1.5 MiB/block = >1.5 Gbps per peer) so a bursty
+        // peer cannot hoard 400+ blocks before stalling, while a lone LAN peer keeps the
+        // full max_peer_inflight_blocks ceiling.
+        if (m_cached_active_download_peers > 1) {
+            max_blocks = std::min(max_blocks, 128);
+        }
     }
-    const int64_t count = 1 + (pipeline.count() / per_block_us);
-    return static_cast<int>(std::clamp<int64_t>(count, 1, m_config.max_peer_inflight_blocks));
+    int64_t count = 1 + (pipeline.count() / per_block_us);
+    // Exponential slow-start ramp: prevent a newly probed peer from jumping from 1 block
+    // straight to 128-512 blocks on its first coalesced burst (samples 1->4, 2->8, 3->16,
+    // 4->32, 5->64, 6->128), and cap large-block peers at 32 blocks until they accumulate
+    // >= 500ms of active wire time (when loaded goodput bounding engages).
+    if (peer.samples < 7) {
+        const int64_t ramp_cap = int64_t{1} << (peer.samples + 1);
+        count = std::min(count, ramp_cap);
+    }
+    const auto active = peer.prev_window_active + peer.cur_window_active;
+    if (large_blocks && active < std::chrono::milliseconds{500}) {
+        count = std::min<int64_t>(count, 32);
+    }
+    return static_cast<int>(std::clamp<int64_t>(count, 1, max_blocks));
 }
 
 uint64_t BlockDownloadScheduler::ComputePeerByteBudget(PeerId id) const
@@ -990,12 +1030,14 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
                     : 0.0;
                 const auto t_need = std::chrono::microseconds{static_cast<int64_t>(need_s * 1'000'000.0)};
                 const auto our_eta = is_frontier ? BatchBlockEta(peer, 1, slot_bytes) : single_est_eta;
+                const auto max_frontier_hedge_eta = std::max(m_config.target_pipeline_time * 2, peer.rtt * 4);
+                const bool frontier_fifo_too_deep = is_frontier && peer.on_wire_blocks > 0 && our_eta > max_frontier_hedge_eta;
                 const auto launch_horizon = is_frontier ? our_eta : SingleBlockEta(peer, slot_bytes);
                 if (!is_frontier && t_need > launch_horizon && slot_bytes <= est_block * 2) {
                     // Since ahead_bytes and blocks_ahead increase monotonically, no deeper
                     // in-flight slot can enter the behind-frontier hedge horizon either.
                     can_hedge_behind_frontier = false;
-                } else if (t_need <= launch_horizon) {
+                } else if (!frontier_fifo_too_deep && t_need <= launch_horizon) {
                     // Evaluate every existing owner of this slot (1 normally, up to 2 on a
                     // stalled frontier block needing a second hedge): only hedge if ALL
                     // existing owners are too slow or stalled.
@@ -1415,9 +1457,17 @@ bool BlockDownloadScheduler::CanConsiderEmergencyFrontierHedge(PeerId id, std::c
     const auto it = m_peers.find(id);
     if (it == m_peers.end()) return false;
     const PeerState& peer = it->second;
-    return peer.can_serve_blocks && !peer.draining_for_rotation && !peer.silent_dropper &&
-        peer.samples > 0 && peer.on_wire_blocks < m_config.max_peer_inflight_blocks &&
-        now >= peer.paused_until;
+    if (!peer.can_serve_blocks || peer.draining_for_rotation || peer.silent_dropper ||
+        peer.samples == 0 || peer.on_wire_blocks >= m_config.max_peer_inflight_blocks ||
+        now < peer.paused_until) {
+        return false;
+    }
+    if (peer.on_wire_blocks > 0) {
+        const uint64_t est_block = static_cast<uint64_t>(std::max(m_avg_block_bytes, MIN_EST_BLOCK_BYTES));
+        const auto max_frontier_hedge_eta = std::max(m_config.target_pipeline_time * 2, peer.rtt * 4);
+        if (BatchBlockEta(peer, 1, est_block) > max_frontier_hedge_eta) return false;
+    }
+    return true;
 }
 
 } // namespace node

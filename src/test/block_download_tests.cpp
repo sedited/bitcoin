@@ -47,7 +47,7 @@ BOOST_AUTO_TEST_CASE(config_for_node)
     BOOST_CHECK_EQUAL(mid_node.max_peer_inflight_blocks, 512);
 
     const auto high_node = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false);
-    BOOST_CHECK_EQUAL(high_node.window_blocks, 32768);
+    BOOST_CHECK_EQUAL(high_node.window_blocks, 131072);
     BOOST_CHECK_EQUAL(high_node.max_ahead_bytes, 8192_MiB);
     BOOST_CHECK_EQUAL(high_node.max_global_inflight_bytes, 4096_MiB);
     BOOST_CHECK_EQUAL(high_node.max_peer_inflight_bytes, 2048_MiB);
@@ -1026,6 +1026,52 @@ BOOST_AUTO_TEST_CASE(emergency_frontier_hedge_caps_high_rtt_unknown_owner)
     BOOST_REQUIRE_EQUAL(sel_em.hedged_heights.size(), 1U);
     BOOST_CHECK_EQUAL(sel_em.hedged_heights[0], frontier_h);
     BOOST_CHECK(sel_em.heights.empty());
+}
+
+BOOST_AUTO_TEST_CASE(slow_start_and_frontier_hedge_fifo_guard)
+{
+    BlockDownloadConfig cfg = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false);
+    BlockDownloadScheduler sched{cfg};
+
+    std::chrono::microseconds now{100s};
+    sched.AddPeer(1, /*is_temp_ibd_helper=*/false, now); // brand-new bursty peer
+    sched.AddPeer(2, /*is_temp_ibd_helper=*/false, now); // deeply queued peer
+    sched.AddPeer(3, /*is_temp_ibd_helper=*/true, now);  // stalled frontier owner
+    for (PeerId id : {PeerId{1}, PeerId{2}, PeerId{3}}) sched.UpdatePeerChain(id, 5000);
+    sched.UpdatePeerRtt(1, 10ms);
+    sched.UpdatePeerRtt(2, 20ms);
+    sched.UpdatePeerRtt(3, 20ms);
+
+    // Sample #1 arrives instantaneously (e.g. TCP burst): slow-start must cap budget at 4
+    // rather than jumping straight to 512 blocks.
+    sched.RecordBlockRequested(1, 1, now, 256);
+    sched.OnBlockReceived(1, 1, 256, now + 10ms, /*stored=*/true);
+    BOOST_CHECK_EQUAL(sched.ComputePeerBlockBudget(1), 4);
+    sched.AdvanceTip(1, 256, now + 10ms);
+
+    // Give peer 2 10 samples at 40ms/block, then load 100 blocks into its FIFO queue
+    // (~4s FIFO backlog > 2 * target_pipeline_time = 2s).
+    int h = 2;
+    for (int i = 0; i < 10; ++i) {
+        sched.RecordBlockRequested(2, h, now, 1_MiB);
+        now += 40ms;
+        sched.OnBlockReceived(2, h, 1_MiB, now, /*stored=*/true);
+        ++h;
+    }
+    sched.AdvanceTip(h - 1, 10 * 1_MiB, now);
+
+    const int frontier_h = h;
+    sched.RecordBlockRequested(3, frontier_h, now, 1_MiB);
+    for (int i = 1; i <= 100; ++i) {
+        sched.RecordBlockRequested(2, frontier_h + i, now, 1_MiB);
+    }
+
+    // Even after peer 3 has stalled for 10s, deeply queued peer 2 (~4s FIFO ETA) must not
+    // snatch the frontier hedge slot away from idle/lightly-queued peers.
+    now += 10s;
+    BOOST_CHECK(!sched.CanConsiderEmergencyFrontierHedge(2, now));
+    auto sel_deep = sched.SelectBlocksForPeer(2, 5000, 128, now);
+    BOOST_CHECK(sel_deep.hedged_heights.empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
