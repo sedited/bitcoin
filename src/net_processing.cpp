@@ -7488,13 +7488,14 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         }
 
         if (!state.fSyncStarted && CanServeBlocks(peer) && !m_chainman.m_blockman.LoadingBlocks()) {
-            // During low-work initial headers PRESYNC, race up to 8 preferred outbound peers
-            // concurrently so a silent, slow, or high-RTT first peer cannot stall startup before
-            // ParallelHeadersRedownload takes over. Once MinimumChainWork is met and parallel
-            // redownload is complete, immediately send initial getheaders to all preferred outbound
-            // peers so the remaining tail to tip finishes via the fastest peer and all helpers
-            // populate pindexBestKnownBlock without stalling behind a single slow sync peer.
-            static constexpr int MAX_INITIAL_PRESYNC_PEERS{8};
+            // During low-work initial headers PRESYNC, race up to 24 preferred outbound peers
+            // concurrently so an ultra-low-RTT peer finishes PRESYNC quickly instead of stalling
+            // behind higher-RTT first peers before ParallelHeadersRedownload takes over. Once
+            // MinimumChainWork is met and parallel redownload is complete, immediately send
+            // initial getheaders to all preferred outbound peers so the remaining tail to tip
+            // finishes via the fastest peer and all helpers populate pindexBestKnownBlock
+            // without stalling behind a single slow sync peer.
+            static constexpr int MAX_INITIAL_PRESYNC_PEERS{24};
             const bool allow_presync_race{
                 !m_parallel_headers_redownload &&
                 m_chainman.m_best_header->nChainWork < m_chainman.MinimumChainWork() &&
