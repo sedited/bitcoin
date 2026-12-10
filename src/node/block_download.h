@@ -35,7 +35,7 @@ struct BlockDownloadConfig {
     //! Maximum on-the-wire blocks for any single peer.
     int max_peer_inflight_blocks{128};
     //! Target wire pipeline duration per peer (used with peer RTT and throughput).
-    std::chrono::microseconds target_pipeline_time{std::chrono::seconds{2}};
+    std::chrono::microseconds target_pipeline_time{std::chrono::milliseconds{1500}};
     //! Safety factor applied to connector need time when placing slower peers off the frontier.
     double placement_safety{1.0};
     //! Minimum idle interval before sending a single tail probe block to a slow peer.
@@ -189,7 +189,7 @@ public:
      * to disconnect (draining busy slow helpers concurrently before disconnecting).
      * Permanent peers are never drained or returned.
      */
-    std::vector<PeerId> SelectSlowTempPeersToRotate(std::span<const PeerId> temp_peers, std::chrono::microseconds now, size_t max_concurrent = 8);
+    std::vector<PeerId> SelectSlowTempPeersToRotate(std::span<const PeerId> temp_peers, std::chrono::microseconds now, size_t max_concurrent = 8, bool allow_slow_rotation = true);
 
     /** Convenience wrapper returning at most one slow helper ready to disconnect. */
     std::optional<PeerId> SelectSlowTempPeerToRotate(std::span<const PeerId> temp_peers, std::chrono::microseconds now);

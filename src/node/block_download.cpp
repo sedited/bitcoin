@@ -19,7 +19,7 @@ constexpr double MAX_REASONABLE_BPS{2.0 * 1024.0 * 1024.0 * 1024.0}; // 2 GiB/s 
 constexpr std::chrono::microseconds TEMP_PEER_ROTATE_MIN_AGE{std::chrono::seconds{15}};
 constexpr std::chrono::microseconds TEMP_PEER_SILENT_ROTATE_AGE{std::chrono::seconds{10}};
 constexpr std::chrono::microseconds TEMP_PEER_DRAIN_GRACE{std::chrono::seconds{8}};
-constexpr double TEMP_PEER_SLOW_RATIO{0.16};
+constexpr double TEMP_PEER_SLOW_RATIO{0.20};
 constexpr uint32_t MIN_SILENT_DROPS{4};
 constexpr double SILENT_DROP_EWMA_ALPHA{1.0 / 32.0};
 } // namespace
@@ -31,9 +31,9 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool 
         cfg.window_blocks = 1024;
         cfg.max_ahead_bytes = 0; // window_blocks governs prune disk target
     } else {
-        cfg.max_ahead_bytes = std::max<uint64_t>(256_MiB, static_cast<uint64_t>(block_cache_bytes) * 2);
+        cfg.max_ahead_bytes = std::max<uint64_t>(256_MiB, static_cast<uint64_t>(block_cache_bytes) * 4);
         // Derive the height ring size continuously from max_ahead_bytes at a 256 KiB
-        // baseline block size instead of a fixed step ladder, bounded to [1024, 4096]
+        // baseline block size instead of a fixed step ladder, bounded to [1024, 8192]
         // so small caches preserve Bitcoin Core's 1024-block window and large caches
         // keep per-pass ring scans bounded.
         const uint64_t target_blocks{cfg.max_ahead_bytes / (256 * 1024)};
@@ -41,11 +41,13 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool 
     }
 
     const uint64_t cache_ref{block_cache_bytes == 0 ? uint64_t{64_MiB} : static_cast<uint64_t>(block_cache_bytes)};
-    // Scale global in-flight bytes directly from the explicit BlockCache budget without a
-    // fixed 512 MiB ceiling: bytes in flight consume no RAM until arrival, slow peers only
-    // request their BDP (bps * pipeline), and arrival memory stays bounded by -blockcache
-    // and max_ahead_bytes.
-    cfg.max_global_inflight_bytes = std::max<uint64_t>(32_MiB, cache_ref);
+    // Scale global in-flight bytes from BlockCache budget without a fixed ceiling: bytes
+    // in flight consume no RAM until arrival, and Little's Law requires at least
+    // (throughput * target_pipeline_time) bytes in flight across all peers (e.g. ~2 GiB
+    // for 10 Gbps at 1.5s pipeline). Keep pruned / small-cache budgets tight.
+    cfg.max_global_inflight_bytes = std::max<uint64_t>(
+        32_MiB,
+        (!pruned && block_cache_bytes >= 512_MiB) ? (cache_ref * 3) : cache_ref);
     // Size the per-peer byte cap relative to the global in-flight budget (half of global,
     // floor 32 MiB) and the per-peer block cap to 1/8 of the window so no single peer
     // starves a multi-peer pool while high-RAM 10G/100G hosts scale with -blockcache.
@@ -329,6 +331,7 @@ void BlockDownloadScheduler::MarkBlockStored(int height, uint64_t block_bytes, s
             m_global_inflight_bytes = (m_global_inflight_bytes >= owner.est_bytes) ? (m_global_inflight_bytes - owner.est_bytes) : 0;
         }
     }
+    const uint32_t prev_est_bytes = slot.est_bytes;
     slot.num_owners = 0;
     slot.received_from = -1;
     slot.state = SlotState::STORED;
@@ -336,6 +339,11 @@ void BlockDownloadScheduler::MarkBlockStored(int height, uint64_t block_bytes, s
         slot.est_bytes = static_cast<uint32_t>(std::min<uint64_t>(block_bytes, std::numeric_limits<uint32_t>::max()));
     } else if (slot.est_bytes == 0) {
         slot.est_bytes = static_cast<uint32_t>(std::clamp<double>(m_avg_block_bytes, MIN_EST_BLOCK_BYTES, static_cast<double>(std::numeric_limits<uint32_t>::max())));
+    }
+    if (height < m_first_unstored_height && slot.est_bytes != prev_est_bytes) {
+        m_prefix_stored_bytes = (m_prefix_stored_bytes >= prev_est_bytes)
+            ? (m_prefix_stored_bytes - prev_est_bytes + slot.est_bytes)
+            : slot.est_bytes;
     }
 }
 
@@ -667,7 +675,8 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
     int avail_blocks = std::min(max_count, std::max(0, block_budget - peer.on_wire_blocks));
     if (avail_blocks <= 0) return result;
     if (peer.on_wire_blocks > 0 && peer.on_wire_bytes >= byte_budget) return result;
-    if (m_global_inflight_bytes >= m_config.max_global_inflight_bytes && m_global_inflight_bytes > 0) return result;
+    const bool global_inflight_full = (m_global_inflight_bytes >= m_config.max_global_inflight_bytes && m_global_inflight_bytes > 0);
+    if (global_inflight_full && !m_config.enable_hedging) return result;
 
     const uint64_t est_block = static_cast<uint64_t>(std::max(m_avg_block_bytes, MIN_EST_BLOCK_BYTES));
     double drain_bps = 0.0;
@@ -680,6 +689,7 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
 
     const bool is_unknown = (peer.samples == 0);
     const bool is_fast_tier = (!is_unknown && (known_fast_peers == 0 || IsFastTierPeer(peer, best_peer_bps, max_fast_rtt)));
+    if (global_inflight_full && !is_fast_tier) return result;
 
     const int window_end = std::min(peer_best_height, m_tip_height + m_config.window_blocks);
     int effective_window_end = window_end;
@@ -688,8 +698,16 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
     int selected_blocks = 0;
     PeerId first_inflight_owner = -1;
     int first_inflight_height = -1;
+    bool head_stalling = false;
     bool any_needed_in_window = false;
     int fallback_tail_probe_height = -1;
+
+    // Precompute hedging invariants outside the ring scan so thousands of in-flight
+    // slots past the hedging horizon skip hash lookups and floating-point math.
+    const double hedge_bps = (m_connect_bps > 0.0) ? m_connect_bps : drain_bps;
+    const double hedge_blocks_ps = (m_connect_blocks_ps > 0.0) ? m_connect_blocks_ps : drain_blocks_ps;
+    const auto single_est_eta = is_fast_tier ? SingleBlockEta(peer, est_block) : std::chrono::microseconds{0};
+    bool can_hedge_behind_frontier = m_config.enable_hedging && is_fast_tier && !global_inflight_full;
 
     auto can_add_more = [&]() {
         if (selected_blocks >= avail_blocks) return false;
@@ -736,46 +754,41 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
             if (first_inflight_owner == -1 && slot.num_owners > 0) {
                 first_inflight_owner = slot.owners[0].peer_id;
                 first_inflight_height = h;
+                const auto head_owner_it = m_peers.find(first_inflight_owner);
+                head_stalling = (head_owner_it != m_peers.end() && head_owner_it->second.is_stalling);
+                if (head_stalling) can_hedge_behind_frontier = false;
             }
 
-            const auto head_owner_it = (first_inflight_owner != -1) ? m_peers.find(first_inflight_owner) : m_peers.end();
-            const bool head_stalling = (head_owner_it != m_peers.end() && head_owner_it->second.is_stalling);
+            const bool is_frontier = (h == first_inflight_height);
+            // Allow hedging the immediate frontier even when global_inflight_full so a single
+            // stalled frontier block cannot freeze all peers while the window fills behind it.
+            const bool allow_this_hedge = is_frontier
+                ? (m_config.enable_hedging && is_fast_tier && selected_blocks < avail_blocks &&
+                   !(peer.on_wire_blocks > 0 && peer.on_wire_bytes >= byte_budget))
+                : (can_hedge_behind_frontier && can_add_more());
 
-            if (m_config.enable_hedging && is_fast_tier && can_add_more() &&
-                !(head_stalling && h > first_inflight_height) &&
+            if (allow_this_hedge &&
+                !(head_stalling && !is_frontier) &&
                 slot.num_owners == 1 && slot.owners[0].peer_id != id &&
                 h >= peer.min_available_height && !(peer_cannot_serve && peer_cannot_serve(h)) &&
                 CanHedgeBytes(slot_bytes)) {
-                const auto owner_it = m_peers.find(slot.owners[0].peer_id);
-                const bool owner_stalling = (owner_it != m_peers.end() && owner_it->second.is_stalling);
-                if (!owner_stalling) {
-                    const auto elapsed = (now >= slot.owners[0].requested_at)
-                        ? (now - slot.owners[0].requested_at)
-                        : std::chrono::microseconds{0};
-                    const auto our_eta = BatchBlockEta(peer, 1, slot_bytes);
-                    // Estimate t_need from the actual measured tip-connection rate (falling
-                    // back to aggregate peer drain only before the first tip advance) so
-                    // summed peak peer bandwidths do not shrink t_need and pull hedging deep
-                    // into the window.
-                    const double hedge_bps = (m_connect_bps > 0.0) ? m_connect_bps : drain_bps;
-                    const double hedge_blocks_ps = (m_connect_blocks_ps > 0.0) ? m_connect_blocks_ps : drain_blocks_ps;
-                    const double need_s = (hedge_bps > 0.0 && hedge_blocks_ps > 0.0)
-                        ? std::max(static_cast<double>(ahead_bytes) / hedge_bps, static_cast<double>(blocks_ahead) / hedge_blocks_ps)
-                        : 0.0;
-                    const auto t_need = std::chrono::microseconds{static_cast<int64_t>(need_s * 1'000'000.0)};
-
-                    // Just-in-time hedging rule:
-                    // - On the immediate frontier (h == first_inflight_height), launch when
-                    //   t_need <= our_eta (full queued ETA) if the owner is skipped, stalled,
-                    //   or streaming with remaining FIFO ETA > hedge_eta_ratio * our_eta.
-                    // - Behind the frontier (h > first_inflight_height), never fight our own
-                    //   placement on a healthy streaming peer: only hedge when the owner has
-                    //   skipped ahead or been silent past both recovery and hedge_eta_ratio *
-                    //   our_eta, and gate lookahead by SingleBlockEta rather than BatchBlockEta
-                    //   so a busy hedger's own 2s queue does not widen the lookahead window.
-                    const bool is_frontier = (h == first_inflight_height);
-                    const auto launch_horizon = is_frontier ? our_eta : SingleBlockEta(peer, slot_bytes);
-                    if (t_need <= launch_horizon) {
+                const double need_s = (hedge_bps > 0.0 && hedge_blocks_ps > 0.0)
+                    ? std::max(static_cast<double>(ahead_bytes) / hedge_bps, static_cast<double>(blocks_ahead) / hedge_blocks_ps)
+                    : 0.0;
+                const auto t_need = std::chrono::microseconds{static_cast<int64_t>(need_s * 1'000'000.0)};
+                const auto our_eta = is_frontier ? BatchBlockEta(peer, 1, slot_bytes) : single_est_eta;
+                const auto launch_horizon = is_frontier ? our_eta : SingleBlockEta(peer, slot_bytes);
+                if (!is_frontier && t_need > launch_horizon && slot_bytes <= est_block * 2) {
+                    // Since ahead_bytes and blocks_ahead increase monotonically, no deeper
+                    // in-flight slot can enter the behind-frontier hedge horizon either.
+                    can_hedge_behind_frontier = false;
+                } else if (t_need <= launch_horizon) {
+                    const auto owner_it = m_peers.find(slot.owners[0].peer_id);
+                    const bool owner_stalling = (owner_it != m_peers.end() && owner_it->second.is_stalling);
+                    if (!owner_stalling) {
+                        const auto elapsed = (now >= slot.owners[0].requested_at)
+                            ? (now - slot.owners[0].requested_at)
+                            : std::chrono::microseconds{0};
                         const auto owner_rtt = (owner_it != m_peers.end()) ? owner_it->second.rtt : DEFAULT_RTT;
                         bool skipped_ahead = false;
                         auto owner_quiet = elapsed;
@@ -834,8 +847,9 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
                             owner_rem = elapsed;
                         }
 
+                        const auto compare_eta = is_frontier ? our_eta : BatchBlockEta(peer, 1, slot_bytes);
                         const bool owner_too_slow = skipped_ahead ||
-                            static_cast<double>(owner_rem.count()) > m_config.hedge_eta_ratio * static_cast<double>(our_eta.count());
+                            static_cast<double>(owner_rem.count()) > m_config.hedge_eta_ratio * static_cast<double>(compare_eta.count());
                         if (owner_too_slow) {
                             RecordBlockRequested(id, h, now, static_cast<uint32_t>(std::min<uint64_t>(slot_bytes, std::numeric_limits<uint32_t>::max())), /*hedged=*/true);
                             result.hedged_heights.push_back(h);
@@ -846,9 +860,12 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
                 }
             }
 
+            if (global_inflight_full && is_frontier) break;
             ahead_bytes += slot_bytes;
             continue;
         }
+
+        if (global_inflight_full) break;
 
         // SlotState::NEEDED
         if (h < peer.min_available_height || (peer_cannot_serve && peer_cannot_serve(h))) {
@@ -916,7 +933,7 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
     return result;
 }
 
-std::vector<PeerId> BlockDownloadScheduler::SelectSlowTempPeersToRotate(std::span<const PeerId> temp_peers, std::chrono::microseconds now, size_t max_concurrent)
+std::vector<PeerId> BlockDownloadScheduler::SelectSlowTempPeersToRotate(std::span<const PeerId> temp_peers, std::chrono::microseconds now, size_t max_concurrent, bool allow_slow_rotation)
 {
     std::vector<PeerId> to_disconnect;
     if (max_concurrent == 0 || temp_peers.empty()) return to_disconnect;
@@ -1003,6 +1020,7 @@ std::vector<PeerId> BlockDownloadScheduler::SelectSlowTempPeersToRotate(std::spa
             continue;
         }
 
+        if (!allow_slow_rotation) continue;
         if (now < age_base + rotate_window) continue;
 
         const double goodput = (peer.best_height <= m_tip_height) ? 0.0 : PeerGoodputBps(peer, now);
