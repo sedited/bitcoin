@@ -322,7 +322,7 @@ private:
 class ParallelHeadersRedownload
 {
 public:
-    static constexpr size_t MAX_INFLIGHT_WINDOW{256};
+    static constexpr size_t MAX_INFLIGHT_WINDOW{512};
     static constexpr std::chrono::seconds MIN_SEGMENT_TIMEOUT{2};
     static constexpr std::chrono::seconds SEGMENT_TIMEOUT{15};
     static constexpr std::chrono::seconds MAX_IDLE_TIMEOUT{60};

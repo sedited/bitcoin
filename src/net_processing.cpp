@@ -7516,14 +7516,14 @@ bool PeerManagerImpl::SendMessages(CNode& node)
             // immediately send initial getheaders to all preferred outbound peers so the
             // remaining tail to tip finishes via the fastest peer and all helpers populate
             // pindexBestKnownBlock without stalling behind a single slow sync peer.
-            static constexpr int MAX_INITIAL_PRESYNC_PEERS{6};
+            static constexpr int MAX_INITIAL_PRESYNC_PEERS{8};
             const bool allow_presync_race{
                 !m_parallel_headers_redownload &&
                 m_chainman.m_best_header->nChainWork < m_chainman.MinimumChainWork() &&
                 state.fPreferredDownload &&
                 nSyncStarted < MAX_INITIAL_PRESYNC_PEERS};
             bool allow_low_rtt_join{false};
-            if (!allow_presync_race && !m_parallel_headers_redownload && nSyncStarted >= 1 && nSyncStarted < 10 && sync_blocks_and_headers_from_peer) {
+            if (!allow_presync_race && !m_parallel_headers_redownload && nSyncStarted >= 1 && nSyncStarted < 12 && sync_blocks_and_headers_from_peer) {
                 const auto candidate_ping{node.m_min_ping_time.load()};
                 if (candidate_ping != NodeClock::duration::max() && candidate_ping > 0us) {
                     NodeClock::duration active_min_ping{NodeClock::duration::max()};
@@ -7536,7 +7536,7 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                         }
                     });
                     if (active_min_ping != NodeClock::duration::max() &&
-                        active_min_ping >= 25ms &&
+                        active_min_ping >= 10ms &&
                         candidate_ping < active_min_ping / 2) {
                         allow_low_rtt_join = true;
                     }
