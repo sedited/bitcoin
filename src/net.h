@@ -77,7 +77,7 @@ inline constexpr int MAX_ADDNODE_CONNECTIONS = 8;
 /** Maximum number of block-relay-only outgoing connections */
 inline constexpr int MAX_BLOCK_RELAY_ONLY_CONNECTIONS = 2;
 /** Maximum number of temporary block-relay-only helper connections opened during IBD */
-inline constexpr int MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS = 256;
+inline constexpr int MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS = 384;
 /** Maximum number of feeler connections */
 inline constexpr int MAX_FEELER_CONNECTIONS = 1;
 /** Maximum number of private broadcast connections */

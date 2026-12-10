@@ -7027,7 +7027,7 @@ void PeerManagerImpl::RotateSlowIBDHelpersLocked()
 
     const int helper_target{m_connman.GetIBDBlockRelayTarget()};
     const bool allow_slow_rotation{helper_target <= 0 || temp_helpers.size() >= static_cast<size_t>((helper_target * 7) / 8)};
-    for (const node::PeerId slow_id : m_block_download_scheduler.SelectSlowTempPeersToRotate(temp_helpers, current_us, /*max_concurrent=*/16, allow_slow_rotation)) {
+    for (const node::PeerId slow_id : m_block_download_scheduler.SelectSlowTempPeersToRotate(temp_helpers, current_us, /*max_concurrent=*/24, allow_slow_rotation)) {
         // SelectSlowTempPeersToRotate() drains busy helpers before returning them
         // (or allows disconnect once the drain grace period expires on a wedged peer).
         m_connman.ForNode(slow_id, [&](CNode* pnode) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
