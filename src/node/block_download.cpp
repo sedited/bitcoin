@@ -33,11 +33,13 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool 
     } else {
         cfg.max_ahead_bytes = std::max<uint64_t>(256_MiB, static_cast<uint64_t>(block_cache_bytes) * 4);
         // Derive the height ring size continuously from max_ahead_bytes at a 256 KiB
-        // baseline block size instead of a fixed step ladder, bounded to [1024, 16384]
+        // baseline block size instead of a fixed step ladder, bounded to [1024, 32768]
         // so small caches preserve Bitcoin Core's 1024-block window while high-RAM hosts
-        // can pipeline 100+ peers across tiny early-chain blocks without hitting the wall.
-        const uint64_t target_blocks{cfg.max_ahead_bytes / (256 * 1024)};
-        cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, 1024, 16384));
+        // can pipeline 256+ peers across tiny early-chain blocks without hitting the wall.
+        const uint64_t target_blocks{block_cache_bytes >= 512_MiB
+            ? (cfg.max_ahead_bytes / (128 * 1024))
+            : (cfg.max_ahead_bytes / (256 * 1024))};
+        cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, 1024, 32768));
         if (block_cache_bytes >= 512_MiB) {
             // Shorter per-peer FIFO queue (1.0s instead of 1.5s) keeps high-speed peers
             // 10-50x RTT pipeline-saturated while making frontier hedges trigger and land
@@ -98,6 +100,7 @@ void BlockDownloadScheduler::SetConfig(BlockDownloadConfig config)
     m_first_unstored_height = m_tip_height + 1;
     m_prefix_stored_bytes = 0;
     InvalidateScanCache();
+    InvalidateDrainCache();
 }
 
 BlockDownloadScheduler::Slot& BlockDownloadScheduler::SlotForHeight(int height)
@@ -190,6 +193,7 @@ void BlockDownloadScheduler::AddPeer(PeerId id, bool is_temp_ibd_helper, std::ch
     state.cur_window_start = connected_at;
     state.rtt = DEFAULT_RTT;
     m_peers.insert_or_assign(id, state);
+    InvalidateDrainCache();
 }
 
 void BlockDownloadScheduler::RemovePeer(PeerId id)
@@ -211,6 +215,7 @@ void BlockDownloadScheduler::RemovePeer(PeerId id)
     }
     m_peers.erase(it);
     InvalidateScanCache();
+    InvalidateDrainCache();
 }
 
 void BlockDownloadScheduler::UpdatePeerRtt(PeerId id, std::chrono::microseconds min_ping)
@@ -220,6 +225,7 @@ void BlockDownloadScheduler::UpdatePeerRtt(PeerId id, std::chrono::microseconds 
     if (min_ping <= std::chrono::microseconds{0} || min_ping == std::chrono::microseconds::max()) return;
     it->second.rtt = std::max(min_ping, MIN_RTT);
     it->second.has_rtt = true;
+    InvalidateDrainCache();
 }
 
 void BlockDownloadScheduler::UpdatePeerChain(PeerId id, int best_height, bool can_serve_blocks, int min_available_height)
@@ -229,6 +235,7 @@ void BlockDownloadScheduler::UpdatePeerChain(PeerId id, int best_height, bool ca
     it->second.best_height = best_height;
     it->second.can_serve_blocks = can_serve_blocks;
     it->second.min_available_height = std::max(0, min_available_height);
+    InvalidateDrainCache();
 }
 
 void BlockDownloadScheduler::SetPeerPausedUntil(PeerId id, std::chrono::microseconds paused_until)
@@ -319,6 +326,7 @@ void BlockDownloadScheduler::AdvanceTip(int new_tip_height, uint64_t connected_b
             AdvanceScanCacheFirstInFlight(m_tip_height + 1);
         }
     }
+    InvalidateDrainCache();
 }
 
 void BlockDownloadScheduler::ResetTip(int new_tip_height)
@@ -331,6 +339,7 @@ void BlockDownloadScheduler::ResetTip(int new_tip_height)
     m_first_unstored_height = new_tip_height + 1;
     m_prefix_stored_bytes = 0;
     InvalidateScanCache();
+    InvalidateDrainCache();
 }
 
 void BlockDownloadScheduler::MarkBlockStored(int height, uint64_t block_bytes, std::chrono::microseconds now)
@@ -518,6 +527,7 @@ void BlockDownloadScheduler::OnBlockReceived(PeerId id, int height, uint64_t blo
         peer.delivery_from_request = false;
         peer.is_stalling = false;
         peer.silent_drop_ewma *= (1.0 - SILENT_DROP_EWMA_ALPHA);
+        InvalidateDrainCache();
     }
 
     if (height <= m_tip_height || height > m_tip_height + m_config.window_blocks) return;
@@ -596,12 +606,13 @@ double BlockDownloadScheduler::PeerBandwidthBps(const PeerState& peer) const
 {
     if (peer.samples == 0 || peer.ewma_delivery_time.count() <= 0) return 0.0;
     double bps = (peer.ewma_block_bytes * 1'000'000.0) / static_cast<double>(peer.ewma_delivery_time.count());
-    // Bound instantaneous EWMA against rolling loaded goodput once the peer has >= 4 samples
-    // and >= 1s of accumulated active wire time so coalesced TCP recv bursts (sub-ms delivery
-    // gaps) cannot inflate a slow peer into a fast-tier peer or hand it 400+ frontier blocks.
+    // Bound instantaneous EWMA against rolling loaded goodput once blocks are substantial
+    // (>= 64 KiB) and the peer has >= 4 samples and >= 1s of accumulated active wire time,
+    // so coalesced TCP recv bursts cannot inflate a slow peer into a fast-tier peer or hand
+    // it 400+ frontier blocks while keeping tiny early-chain blocks unthrottled.
     const auto active = peer.prev_window_active + peer.cur_window_active;
     const uint64_t bytes = peer.prev_window_bytes + peer.cur_window_bytes;
-    if (peer.samples >= 4 && active >= std::chrono::seconds{1} && bytes > 0) {
+    if (m_avg_block_bytes >= 64.0 * 1024.0 && peer.samples >= 4 && active >= std::chrono::seconds{1} && bytes > 0) {
         const double goodput_bps = (static_cast<double>(bytes) * 1'000'000.0) / static_cast<double>(active.count());
         bps = std::min(bps, std::max(goodput_bps * 1.5, 1.0));
     }
@@ -674,10 +685,12 @@ int BlockDownloadScheduler::ComputePeerBlockBudget(PeerId id) const
     if (peer.samples == 0) return 1;
 
     const auto pipeline = std::max(m_config.target_pipeline_time, peer.rtt * 2);
-    const double bps = PeerBandwidthBps(peer);
-    const double est_block = std::max(m_avg_block_bytes, MIN_EST_BLOCK_BYTES);
-    const int64_t byte_block_us = (bps > 0.0) ? static_cast<int64_t>((est_block * 1'000'000.0) / bps) : 1;
-    const int64_t per_block_us = std::max<int64_t>({peer.ewma_delivery_time.count(), byte_block_us, 1});
+    int64_t per_block_us = std::max<int64_t>(peer.ewma_delivery_time.count(), 1);
+    if (m_avg_block_bytes >= 64.0 * 1024.0) {
+        const double bps = PeerBandwidthBps(peer);
+        const int64_t byte_block_us = (bps > 0.0) ? static_cast<int64_t>((m_avg_block_bytes * 1'000'000.0) / bps) : 1;
+        per_block_us = std::max(per_block_us, byte_block_us);
+    }
     const int64_t count = 1 + (pipeline.count() / per_block_us);
     return static_cast<int>(std::clamp<int64_t>(count, 1, m_config.max_peer_inflight_blocks));
 }
@@ -688,12 +701,13 @@ uint64_t BlockDownloadScheduler::ComputePeerByteBudget(PeerId id) const
     if (it == m_peers.end()) return 0;
     const PeerState& peer = it->second;
     const uint64_t est_block = static_cast<uint64_t>(std::max(m_avg_block_bytes, MIN_EST_BLOCK_BYTES));
-    int active_download_peers = 0;
-    for (const auto& [peer_id, p] : m_peers) {
-        if (p.can_serve_blocks && !p.draining_for_rotation && p.best_height > m_tip_height) {
-            ++active_download_peers;
-        }
+    if (!m_drain_cache_valid) {
+        double d1, d2, d3;
+        int i1;
+        std::chrono::microseconds t1, t2;
+        ComputeDrainRates(d1, d2, d3, i1, t1, t2);
     }
+    const int active_download_peers = m_cached_active_download_peers;
     // Allow a lone download peer (e.g. single 10G/100G LAN sync) to use the full global
     // in-flight budget unless the caller configured an explicit tighter per-peer ceiling.
     const uint64_t peer_cap = (active_download_peers <= 1 &&
@@ -711,6 +725,16 @@ uint64_t BlockDownloadScheduler::ComputePeerByteBudget(PeerId id) const
 
 void BlockDownloadScheduler::ComputeDrainRates(double& drain_bps, double& drain_blocks_ps, double& best_peer_bps, int& known_fast_peers, std::chrono::microseconds& max_fast_rtt, std::chrono::microseconds& min_rtt) const
 {
+    if (m_drain_cache_valid) {
+        drain_bps = m_cached_drain_bps;
+        drain_blocks_ps = m_cached_drain_blocks_ps;
+        best_peer_bps = m_cached_best_peer_bps;
+        known_fast_peers = m_cached_known_fast_peers;
+        max_fast_rtt = m_cached_max_fast_rtt;
+        min_rtt = m_cached_min_rtt;
+        return;
+    }
+
     double sum_bps = 0.0;
     double sum_blocks_ps = 0.0;
     double best_established_bps = 0.0;
@@ -718,9 +742,12 @@ void BlockDownloadScheduler::ComputeDrainRates(double& drain_bps, double& drain_
     best_peer_bps = 0.0;
     known_fast_peers = 0;
     min_rtt = std::chrono::microseconds::max();
+    int active_download_peers = 0;
 
     for (const auto& [peer_id, p] : m_peers) {
-        if (!p.can_serve_blocks || p.draining_for_rotation || p.best_height <= m_tip_height || p.samples == 0) continue;
+        if (!p.can_serve_blocks || p.draining_for_rotation || p.best_height <= m_tip_height) continue;
+        ++active_download_peers;
+        if (p.samples == 0) continue;
         min_rtt = std::min(min_rtt, p.rtt);
     }
     if (min_rtt == std::chrono::microseconds::max()) {
@@ -753,6 +780,15 @@ void BlockDownloadScheduler::ComputeDrainRates(double& drain_bps, double& drain_
 
     drain_bps = std::max(m_connect_bps, sum_bps);
     drain_blocks_ps = std::max(m_connect_blocks_ps, sum_blocks_ps);
+
+    m_cached_drain_bps = drain_bps;
+    m_cached_drain_blocks_ps = drain_blocks_ps;
+    m_cached_best_peer_bps = best_peer_bps;
+    m_cached_known_fast_peers = known_fast_peers;
+    m_cached_max_fast_rtt = max_fast_rtt;
+    m_cached_min_rtt = min_rtt;
+    m_cached_active_download_peers = active_download_peers;
+    m_drain_cache_valid = true;
 }
 
 bool BlockDownloadScheduler::CanHedgeBytes(uint64_t est_bytes) const
@@ -777,7 +813,11 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
     PeerState& peer = peer_it->second;
 
     if (!peer.can_serve_blocks || peer.draining_for_rotation || peer.silent_dropper || now < peer.paused_until) return result;
-    peer.best_height = std::max(peer.best_height, peer_best_height);
+    if (peer_best_height > peer.best_height) {
+        const bool crossed_tip = (peer.best_height <= m_tip_height && peer_best_height > m_tip_height);
+        peer.best_height = peer_best_height;
+        if (crossed_tip) InvalidateDrainCache();
+    }
 
     const int block_budget = ComputePeerBlockBudget(id);
     const uint64_t byte_budget = ComputePeerByteBudget(id);
@@ -1304,6 +1344,7 @@ std::vector<PeerId> BlockDownloadScheduler::SelectSlowTempPeersToRotate(std::spa
             // instead of refusing rotation whenever on_wire_blocks > 0 on a check tick.
             chosen.draining_for_rotation = true;
             chosen.draining_since = now;
+            InvalidateDrainCache();
         }
     }
 

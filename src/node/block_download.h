@@ -272,6 +272,7 @@ private:
     bool CanHedgeBytes(uint64_t est_bytes) const;
 
     void InvalidateScanCache() { m_scan_cache_valid = false; }
+    void InvalidateDrainCache() { m_drain_cache_valid = false; }
     void AdvanceScanCacheFirstInFlight(int start_h);
 
     BlockDownloadConfig m_config;
@@ -303,6 +304,17 @@ private:
     uint64_t m_scan_cache_ahead_bytes{0};
     int m_scan_cache_first_inflight_h{-1};
     PeerId m_scan_cache_first_inflight_owner{-1};
+    // Cached peer-pool aggregates computed by ComputeDrainRates() so calling
+    // SelectBlocksForPeer() across 100-256 peers in one scheduling pass stays O(N)
+    // instead of O(N^2).
+    mutable bool m_drain_cache_valid{false};
+    mutable double m_cached_drain_bps{0.0};
+    mutable double m_cached_drain_blocks_ps{0.0};
+    mutable double m_cached_best_peer_bps{0.0};
+    mutable int m_cached_known_fast_peers{0};
+    mutable std::chrono::microseconds m_cached_max_fast_rtt{0};
+    mutable std::chrono::microseconds m_cached_min_rtt{0};
+    mutable int m_cached_active_download_peers{0};
 };
 
 } // namespace node
