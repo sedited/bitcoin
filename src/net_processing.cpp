@@ -4052,6 +4052,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
 
     // Check whether this headers message fulfills an active parallel redownload segment.
     ParallelHeadersRedownload::SubmitResult parallel_result;
+    bool parallel_redownload_active{false};
     {
         LOCK(cs_main);
         if (m_parallel_headers_redownload) {
@@ -4061,6 +4062,13 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
                 LogDebug(BCLog::NET, "Parallel headers redownload complete (%u segments)\n",
                          m_parallel_headers_redownload->NumSegments());
                 EndParallelHeadersRedownload();
+            } else {
+                parallel_redownload_active = true;
+                if (parallel_result.matched && parallel_result.valid) {
+                    if (const CNodeState* state{State(pfrom.GetId())}) {
+                        MaybeRequestParallelHeadersSegment(pfrom, peer, *state);
+                    }
+                }
             }
         }
     }
@@ -4077,6 +4085,28 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
     // If we're in the middle of headers sync, let it do its magic.
     bool have_headers_sync = false;
     if (!already_validated_work) {
+        if (parallel_redownload_active) {
+            // Another peer already finished PRESYNC and started parallel redownload;
+            // tear down this peer's redundant PRESYNC and enlist it in segment downloads.
+            bool cancelled_presync{false};
+            {
+                LOCK(peer.m_headers_sync_mutex);
+                if (peer.m_headers_sync) {
+                    peer.m_headers_sync.reset(nullptr);
+                    LOCK(m_headers_presync_mutex);
+                    m_headers_presync_stats.erase(pfrom.GetId());
+                    cancelled_presync = true;
+                }
+            }
+            if (cancelled_presync) {
+                peer.m_last_getheaders_timestamp = {};
+                LOCK(cs_main);
+                if (const CNodeState* state{State(pfrom.GetId())}) {
+                    MaybeRequestParallelHeadersSegment(pfrom, peer, *state);
+                }
+                return;
+            }
+        }
         const bool allow_parallel{WITH_LOCK(cs_main, return !m_parallel_headers_redownload && m_num_preferred_download_peers >= 2)};
         std::vector<uint256> parallel_anchors;
         {
@@ -4088,11 +4118,17 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
         }
 
         if (!parallel_anchors.empty()) {
-            LOCK(cs_main);
-            m_parallel_headers_redownload.emplace(parallel_anchors);
-            m_parallel_headers_presync_peer = pfrom.GetId();
-            LogDebug(BCLog::NET, "Started parallel headers redownload with %u segments (triggered by peer=%d)\n",
-                     m_parallel_headers_redownload->NumSegments(), pfrom.GetId());
+            {
+                LOCK(cs_main);
+                m_parallel_headers_redownload.emplace(parallel_anchors);
+                m_parallel_headers_presync_peer = pfrom.GetId();
+                LogDebug(BCLog::NET, "Started parallel headers redownload with %u segments (triggered by peer=%d)\n",
+                         m_parallel_headers_redownload->NumSegments(), pfrom.GetId());
+                if (const CNodeState* state{State(pfrom.GetId())}) {
+                    MaybeRequestParallelHeadersSegment(pfrom, peer, *state);
+                }
+            }
+            m_connman.WakeMessageHandler();
         }
 
         // The headers we passed in may have been:
@@ -4144,6 +4180,17 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
     // on startup).
     if (pfrom.HasPermission(NetPermissionFlags::NoBan)) {
         already_validated_work = true;
+    }
+
+    // If parallel headers redownload is already running, do not start a redundant
+    // low-work PRESYNC for this peer; enlist it in segment redownload instead.
+    if (!already_validated_work && parallel_redownload_active) {
+        peer.m_last_getheaders_timestamp = {};
+        LOCK(cs_main);
+        if (const CNodeState* state{State(pfrom.GetId())}) {
+            MaybeRequestParallelHeadersSegment(pfrom, peer, *state);
+        }
+        return;
     }
 
     // At this point, the headers connect to something in our block index.
@@ -7402,10 +7449,18 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         }
 
         if (!state.fSyncStarted && CanServeBlocks(peer) && !m_chainman.m_blockman.LoadingBlocks()) {
-            // Only actively request headers from a single peer, unless we're close to today,
-            // or a much lower-RTT preferred peer can join a high-latency initial headers sync.
+            // During low-work initial headers PRESYNC, race up to 6 preferred outbound peers
+            // concurrently so a silent, slow, or high-RTT first peer cannot stall startup before
+            // ParallelHeadersRedownload takes over. After reaching MinimumChainWork, stick to a
+            // single sync peer unless a much lower-RTT preferred peer can join or we're close to today.
+            static constexpr int MAX_INITIAL_PRESYNC_PEERS{6};
+            const bool allow_presync_race{
+                !m_parallel_headers_redownload &&
+                m_chainman.m_best_header->nChainWork < m_chainman.MinimumChainWork() &&
+                state.fPreferredDownload &&
+                nSyncStarted < MAX_INITIAL_PRESYNC_PEERS};
             bool allow_low_rtt_join{false};
-            if (!m_parallel_headers_redownload && nSyncStarted == 1 && sync_blocks_and_headers_from_peer) {
+            if (!allow_presync_race && !m_parallel_headers_redownload && nSyncStarted == 1 && sync_blocks_and_headers_from_peer) {
                 const auto candidate_ping{node.m_min_ping_time.load()};
                 if (candidate_ping != NodeClock::duration::max() && candidate_ping > 0us) {
                     NodeClock::duration active_min_ping{NodeClock::duration::max()};
@@ -7424,7 +7479,7 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                     }
                 }
             }
-            if ((nSyncStarted == 0 && sync_blocks_and_headers_from_peer) || allow_low_rtt_join || m_chainman.m_best_header->Time() > NodeClock::now() - 24h) {
+            if ((nSyncStarted == 0 && sync_blocks_and_headers_from_peer) || allow_presync_race || allow_low_rtt_join || m_chainman.m_best_header->Time() > NodeClock::now() - 24h) {
                 const CBlockIndex* pindexStart = m_chainman.m_best_header;
                 /* If possible, start at the block preceding the currently
                    best known header.  This ensures that we always get a
