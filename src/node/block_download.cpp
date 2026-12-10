@@ -595,7 +595,16 @@ void BlockDownloadScheduler::AccountPeerWireTime(PeerState& peer, std::chrono::m
 double BlockDownloadScheduler::PeerBandwidthBps(const PeerState& peer) const
 {
     if (peer.samples == 0 || peer.ewma_delivery_time.count() <= 0) return 0.0;
-    const double bps = (peer.ewma_block_bytes * 1'000'000.0) / static_cast<double>(peer.ewma_delivery_time.count());
+    double bps = (peer.ewma_block_bytes * 1'000'000.0) / static_cast<double>(peer.ewma_delivery_time.count());
+    // Bound instantaneous EWMA against rolling loaded goodput once the peer has >= 4 samples
+    // and >= 1s of accumulated active wire time so coalesced TCP recv bursts (sub-ms delivery
+    // gaps) cannot inflate a slow peer into a fast-tier peer or hand it 400+ frontier blocks.
+    const auto active = peer.prev_window_active + peer.cur_window_active;
+    const uint64_t bytes = peer.prev_window_bytes + peer.cur_window_bytes;
+    if (peer.samples >= 4 && active >= std::chrono::seconds{1} && bytes > 0) {
+        const double goodput_bps = (static_cast<double>(bytes) * 1'000'000.0) / static_cast<double>(active.count());
+        bps = std::min(bps, std::max(goodput_bps * 1.5, 1.0));
+    }
     return std::clamp(bps, 1.0, MAX_REASONABLE_BPS);
 }
 
@@ -665,7 +674,10 @@ int BlockDownloadScheduler::ComputePeerBlockBudget(PeerId id) const
     if (peer.samples == 0) return 1;
 
     const auto pipeline = std::max(m_config.target_pipeline_time, peer.rtt * 2);
-    const int64_t per_block_us = std::max<int64_t>(peer.ewma_delivery_time.count(), 1);
+    const double bps = PeerBandwidthBps(peer);
+    const double est_block = std::max(m_avg_block_bytes, MIN_EST_BLOCK_BYTES);
+    const int64_t byte_block_us = (bps > 0.0) ? static_cast<int64_t>((est_block * 1'000'000.0) / bps) : 1;
+    const int64_t per_block_us = std::max<int64_t>({peer.ewma_delivery_time.count(), byte_block_us, 1});
     const int64_t count = 1 + (pipeline.count() / per_block_us);
     return static_cast<int>(std::clamp<int64_t>(count, 1, m_config.max_peer_inflight_blocks));
 }
