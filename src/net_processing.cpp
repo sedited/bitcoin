@@ -118,7 +118,7 @@ static constexpr auto STALE_CHECK_INTERVAL{10min};
 /** How frequently to check for extra outbound peers and disconnect */
 static constexpr auto EXTRA_PEER_CHECK_INTERVAL{45s};
 /** How frequently to evaluate and rotate slow temporary IBD block-relay helpers */
-static constexpr auto TEMP_PEER_ROTATE_INTERVAL{3s};
+static constexpr auto TEMP_PEER_ROTATE_INTERVAL{5s};
 /** Minimum time an outbound-peer-eviction candidate must be connected for, in order to evict */
 static constexpr auto MINIMUM_CONNECT_TIME{30s};
 /** SHA256("main address relay")[0:8] */
@@ -7008,8 +7008,8 @@ void PeerManagerImpl::RotateSlowIBDHelpersLocked()
     if (temp_helpers.empty()) return;
 
     const int helper_target{m_connman.GetIBDBlockRelayTarget()};
-    const bool allow_slow_rotation{helper_target <= 0 || temp_helpers.size() >= static_cast<size_t>((helper_target * 13) / 16)};
-    for (const node::PeerId slow_id : m_block_download_scheduler.SelectSlowTempPeersToRotate(temp_helpers, current_us, /*max_concurrent=*/48, allow_slow_rotation)) {
+    const bool allow_slow_rotation{helper_target <= 0 || temp_helpers.size() >= static_cast<size_t>((helper_target * 7) / 8)};
+    for (const node::PeerId slow_id : m_block_download_scheduler.SelectSlowTempPeersToRotate(temp_helpers, current_us, /*max_concurrent=*/16, allow_slow_rotation)) {
         // SelectSlowTempPeersToRotate() drains busy helpers before returning them
         // (or allows disconnect once the drain grace period expires on a wedged peer).
         m_connman.ForNode(slow_id, [&](CNode* pnode) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
@@ -7505,7 +7505,7 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                 state.fPreferredDownload &&
                 nSyncStarted < MAX_INITIAL_PRESYNC_PEERS};
             bool allow_low_rtt_join{false};
-            if (!allow_presync_race && !m_parallel_headers_redownload && nSyncStarted == 1 && sync_blocks_and_headers_from_peer) {
+            if (!allow_presync_race && !m_parallel_headers_redownload && nSyncStarted >= 1 && nSyncStarted < 10 && sync_blocks_and_headers_from_peer) {
                 const auto candidate_ping{node.m_min_ping_time.load()};
                 if (candidate_ping != NodeClock::duration::max() && candidate_ping > 0us) {
                     NodeClock::duration active_min_ping{NodeClock::duration::max()};
@@ -7518,7 +7518,7 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                         }
                     });
                     if (active_min_ping != NodeClock::duration::max() &&
-                        active_min_ping >= 100ms &&
+                        active_min_ping >= 25ms &&
                         candidate_ping < active_min_ping / 2) {
                         allow_low_rtt_join = true;
                     }
@@ -7997,14 +7997,21 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                     // Decided on a later pass.
                 } else if (CNodeState* staller_state{State(staller)}; staller_state && staller_state->m_stalling_since == 0us) {
                     staller_state->m_stalling_since = current_time;
-                    m_block_download_scheduler.SetPeerStalling(staller, true);
+                    bool keep_hedging_open{false};
                     if (request_in_ibd) {
-                        m_block_download_scheduler.SetPeerPausedUntil(staller, current_time + 5s);
                         if (staller_state->m_recent_stall_window_start == 0us || current_time > staller_state->m_recent_stall_window_start + 15s) {
                             staller_state->m_recent_stall_window_start = current_time;
                             staller_state->m_recent_stall_count = 1;
                         } else {
                             ++staller_state->m_recent_stall_count;
+                        }
+                        m_block_download_scheduler.SetPeerPausedUntil(
+                            staller, current_time + (staller_state->m_recent_stall_count >= 2 ? 15s : 5s));
+                        if (staller_state->m_recent_stall_count >= 2) {
+                            // Do not disable hedging on a repeatedly trickling staller (such as a
+                            // permanent peer that cannot be rotated) so fast peers can rescue its
+                            // frontier blocks immediately instead of sitting hostage.
+                            keep_hedging_open = true;
                         }
                         if (staller_state->m_recent_stall_count >= 3) {
                             m_connman.ForNode(staller, [staller](CNode* pnode) {
@@ -8015,6 +8022,9 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                                 return true;
                             });
                         }
+                    }
+                    if (!keep_hedging_open) {
+                        m_block_download_scheduler.SetPeerStalling(staller, true);
                     }
                     LogDebug(BCLog::NET, "Stall started peer=%d\n", staller);
                 }

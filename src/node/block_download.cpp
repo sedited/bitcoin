@@ -31,14 +31,19 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool 
         cfg.window_blocks = 1024;
         cfg.max_ahead_bytes = 0; // window_blocks governs prune disk target
     } else {
-        cfg.max_ahead_bytes = std::max<uint64_t>(256_MiB, static_cast<uint64_t>(block_cache_bytes) * 4);
+        // At 8-10 Gbps (~1.1 GB/s), 4 GiB is only ~3.6s of lookahead. For large caches
+        // (>= 1 GiB), use 8 GiB of on-disk lookahead (BlockCache bounds RAM separately)
+        // so slow/unknown tail probes have >7s before reaching the frontier.
+        cfg.max_ahead_bytes = std::max<uint64_t>(
+            256_MiB,
+            block_cache_bytes >= 1024_MiB
+                ? static_cast<uint64_t>(block_cache_bytes) * 8
+                : static_cast<uint64_t>(block_cache_bytes) * 4);
         // Derive the height ring size continuously from max_ahead_bytes at a 256 KiB
         // baseline block size instead of a fixed step ladder, bounded to [1024, 32768]
         // so small caches preserve Bitcoin Core's 1024-block window while high-RAM hosts
         // can pipeline 256+ peers across tiny early-chain blocks without hitting the wall.
-        const uint64_t target_blocks{block_cache_bytes >= 512_MiB
-            ? (cfg.max_ahead_bytes / (128 * 1024))
-            : (cfg.max_ahead_bytes / (256 * 1024))};
+        const uint64_t target_blocks{cfg.max_ahead_bytes / (256 * 1024)};
         cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, 1024, 32768));
         if (block_cache_bytes >= 512_MiB) {
             // Shorter per-peer FIFO queue (1.0s instead of 1.5s) keeps high-speed peers
@@ -51,11 +56,13 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool 
     const uint64_t cache_ref{block_cache_bytes == 0 ? uint64_t{64_MiB} : static_cast<uint64_t>(block_cache_bytes)};
     // Scale global in-flight bytes from BlockCache budget without a fixed ceiling: bytes
     // in flight consume no RAM until arrival, and Little's Law requires at least
-    // (throughput * target_pipeline_time) bytes in flight across all peers (e.g. ~2 GiB
-    // for 10 Gbps at 1.5s pipeline). Keep pruned / small-cache budgets tight.
+    // (throughput * target_pipeline_time) bytes in flight across all peers (e.g. ~2-4 GiB
+    // for 10 Gbps+ multi-peer pools). Keep pruned / small-cache budgets tight.
     cfg.max_global_inflight_bytes = std::max<uint64_t>(
         32_MiB,
-        (!pruned && block_cache_bytes >= 512_MiB) ? (cache_ref * 3) : cache_ref);
+        (!pruned && block_cache_bytes >= 1024_MiB)
+            ? (cache_ref * 4)
+            : ((!pruned && block_cache_bytes >= 512_MiB) ? (cache_ref * 3) : cache_ref));
     // Size the per-peer byte cap relative to the global in-flight budget (half of global,
     // floor 32 MiB) and the per-peer block cap to 1/8 of the window so no single peer
     // starves a multi-peer pool while high-RAM 10G/100G hosts scale with -blockcache.
@@ -1270,14 +1277,20 @@ std::vector<PeerId> BlockDownloadScheduler::SelectSlowTempPeersToRotate(std::spa
     std::sort(active_goodputs.begin(), active_goodputs.end(), std::greater<double>{});
     const double best_goodput_bps = active_goodputs.front();
     // In large IBD helper pools (>= 16 active peers), anchor slow-peer rotation to the
-    // 87.5th-percentile peer (e.g. ~#12 out of 96-128) so healthy 50-500 Mbps peers are
-    // retained while slower 10-40 Mbps campers steadily rotate out to discover fast peers.
-    const double ref_goodput_bps = (active_goodputs.size() >= 16)
-        ? active_goodputs[active_goodputs.size() / 8]
+    // 75th-percentile peer at 0.35x so threshold scales smoothly as the top quartile fills
+    // with fast peers (keeping solid >= 50 Mbps peers while rotating out slow campers
+    // without being skewed by top-decile outliers).
+    const bool large_pool = (active_goodputs.size() >= 16);
+    const double ref_goodput_bps = large_pool
+        ? active_goodputs[active_goodputs.size() / 4]
         : ((active_goodputs.size() >= 3)
             ? std::max(active_goodputs[2], best_goodput_bps * 0.5)
             : best_goodput_bps);
-    const double slow_threshold_bps = ref_goodput_bps * TEMP_PEER_SLOW_RATIO;
+    const double slow_threshold_bps = ref_goodput_bps * (large_pool ? 0.35 : TEMP_PEER_SLOW_RATIO);
+    // Do not rotate measured peers for byte-goodput during tiny early-chain blocks
+    // (< 64 KiB, e.g. 0->200k) where 215-byte block byte-rates are meaningless and
+    // churning helpers drops active pipelines.
+    const bool allow_measured_slow = allow_slow_rotation && (!large_pool || m_avg_block_bytes >= 64.0 * 1024.0);
     const bool clearnet_fast_rtt = (min_rtt < std::chrono::milliseconds{250});
     const auto extreme_rtt_threshold = std::max(min_rtt * 10, std::chrono::microseconds{1'500'000});
 
@@ -1305,7 +1318,7 @@ std::vector<PeerId> BlockDownloadScheduler::SelectSlowTempPeersToRotate(std::spa
             continue;
         }
 
-        if (!allow_slow_rotation) continue;
+        if (!allow_measured_slow) continue;
         if (now < age_base + rotate_window) continue;
 
         const double goodput = (peer.best_height <= m_tip_height) ? 0.0 : PeerGoodputBps(peer, now);
