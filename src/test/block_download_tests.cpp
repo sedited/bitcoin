@@ -340,18 +340,26 @@ BOOST_AUTO_TEST_CASE(select_slow_temp_peer_to_rotate)
     sched.RecordBlockRequested(3, 3, now, 1_MiB);
     sched.OnBlockReceived(3, 3, 1_MiB, now + 5s, true);
 
-    // Before min age (30s): nobody rotated.
+    // Before silent/min age (10s / 15s): nobody rotated.
     const std::vector<PeerId> all_ids{1, 2, 3, 4};
-    BOOST_CHECK(!sched.SelectSlowTempPeerToRotate(all_ids, now + 25s).has_value());
+    BOOST_CHECK(!sched.SelectSlowTempPeerToRotate(all_ids, now + 8s).has_value());
 
     // Passing permanent peer 2 alone must NEVER select it for rotation.
     const std::vector<PeerId> perm_only{1, 2};
     BOOST_CHECK(!sched.SelectSlowTempPeerToRotate(perm_only, now + 60s).has_value());
 
-    // Past min age: silent temp peer 4 is selected; if only temp peer 3 is checked, 3 is selected.
-    BOOST_CHECK_EQUAL(sched.SelectSlowTempPeerToRotate(all_ids, now + 40s).value_or(-1), 4);
+    // Past silent age (10s) but before measured min age (15s): silent temp peer 4 rotates, measured peer 3 waits.
+    BOOST_CHECK_EQUAL(sched.SelectSlowTempPeerToRotate(all_ids, now + 12s).value_or(-1), 4);
     const std::vector<PeerId> temp3_only{3};
-    BOOST_CHECK_EQUAL(sched.SelectSlowTempPeerToRotate(temp3_only, now + 40s).value_or(-1), 3);
+    BOOST_CHECK(!sched.SelectSlowTempPeerToRotate(temp3_only, now + 12s).has_value());
+
+    // Past measured min age (15s): both silent peer 4 and slow peer 3 rotate concurrently.
+    BOOST_CHECK_EQUAL(sched.SelectSlowTempPeerToRotate(all_ids, now + 20s).value_or(-1), 4);
+    BOOST_CHECK_EQUAL(sched.SelectSlowTempPeerToRotate(temp3_only, now + 20s).value_or(-1), 3);
+    const auto batch = sched.SelectSlowTempPeersToRotate(all_ids, now + 20s);
+    BOOST_REQUIRE_EQUAL(batch.size(), 2U);
+    BOOST_CHECK_EQUAL(batch[0], 4);
+    BOOST_CHECK_EQUAL(batch[1], 3);
 }
 
 BOOST_AUTO_TEST_CASE(heterogeneous_ibd_simulation)
@@ -698,7 +706,7 @@ BOOST_AUTO_TEST_CASE(helper_rotation_windowed_goodput_and_drain)
     }
 
     int h = 1;
-    // Window 1 (45s): peers 1 and 2 deliver 20 MB/s (900 MiB over 45s); peer 3 delivers 4 MB/s.
+    // Window 1 (45s): peers 1 and 2 deliver 20 MB/s (900 MiB over 45s); peer 3 delivers 6 MB/s (30% > 25% threshold).
     const auto t0 = now;
     for (int i = 0; i < 45; ++i) {
         const auto s = t0 + std::chrono::seconds{i};
@@ -709,8 +717,8 @@ BOOST_AUTO_TEST_CASE(helper_rotation_windowed_goodput_and_drain)
         sched.RecordBlockRequested(2, h, s, 20_MiB);
         sched.OnBlockReceived(2, h, 20_MiB, e, /*stored=*/true);
         ++h;
-        sched.RecordBlockRequested(3, h, s, 4_MiB);
-        sched.OnBlockReceived(3, h, 4_MiB, e, /*stored=*/true);
+        sched.RecordBlockRequested(3, h, s, 6_MiB);
+        sched.OnBlockReceived(3, h, 6_MiB, e, /*stored=*/true);
         ++h;
     }
     now = t0 + 45s;
@@ -738,13 +746,13 @@ BOOST_AUTO_TEST_CASE(helper_rotation_windowed_goodput_and_drain)
     }
     now += 45s;
 
-    // Peer 2's rolling two-window goodput is (900 + 45) MiB / 90s = 10.5 MiB/s (> 10% of 20 MiB/s),
+    // Peer 2's rolling two-window goodput is (900 + 45) MiB / 90s = 10.5 MiB/s (> 25% of 20 MiB/s),
     // so the brief 45s dip does NOT evict it.
     const std::vector<PeerId> temp2_only{2};
     BOOST_CHECK(!sched.SelectSlowTempPeerToRotate(temp2_only, now).has_value());
     BOOST_CHECK(!sched.GetPeerStats(2)->draining_for_rotation);
 
-    // Peer 3 stalled for 45s (180 MiB / 90s = 2 MiB/s <= 10% of 20 MiB/s) while holding stuck_h:
+    // Peer 3 stalled for 45s (270 MiB / 90s = 3 MiB/s <= 25% of 20 MiB/s) while holding stuck_h:
     // it enters draining state without disconnecting immediately.
     const std::vector<PeerId> temp3_only{3};
     BOOST_CHECK(!sched.SelectSlowTempPeerToRotate(temp3_only, now).has_value());
@@ -755,11 +763,11 @@ BOOST_AUTO_TEST_CASE(helper_rotation_windowed_goodput_and_drain)
     BOOST_CHECK(sel_drain.heights.empty());
     BOOST_CHECK(sel_drain.hedged_heights.empty());
 
-    // Before the 30s drain grace period expires (still holding stuck_h): not rotated yet.
-    BOOST_CHECK(!sched.SelectSlowTempPeerToRotate(temp3_only, now + 10s).has_value());
+    // Before the 10s drain grace period expires (still holding stuck_h): not rotated yet.
+    BOOST_CHECK(!sched.SelectSlowTempPeerToRotate(temp3_only, now + 5s).has_value());
 
-    // Once the 30s drain grace period expires even with stuck_h still on the wire, peer 3 rotates.
-    BOOST_CHECK_EQUAL(sched.SelectSlowTempPeerToRotate(temp3_only, now + 31s).value_or(-1), 3);
+    // Once the 10s drain grace period expires even with stuck_h still on the wire, peer 3 rotates.
+    BOOST_CHECK_EQUAL(sched.SelectSlowTempPeerToRotate(temp3_only, now + 11s).value_or(-1), 3);
 }
 
 BOOST_AUTO_TEST_CASE(hedging_skips_healthy_streaming_peer_on_tiny_blocks)

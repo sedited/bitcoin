@@ -16,7 +16,10 @@ constexpr std::chrono::microseconds DEFAULT_RTT{std::chrono::milliseconds{100}};
 constexpr std::chrono::microseconds MIN_RTT{std::chrono::milliseconds{1}};
 constexpr double MIN_EST_BLOCK_BYTES{256.0};
 constexpr double MAX_REASONABLE_BPS{2.0 * 1024.0 * 1024.0 * 1024.0}; // 2 GiB/s cap for zero-clock bursts
-constexpr std::chrono::microseconds TEMP_PEER_ROTATE_MIN_AGE{std::chrono::seconds{30}};
+constexpr std::chrono::microseconds TEMP_PEER_ROTATE_MIN_AGE{std::chrono::seconds{15}};
+constexpr std::chrono::microseconds TEMP_PEER_SILENT_ROTATE_AGE{std::chrono::seconds{10}};
+constexpr std::chrono::microseconds TEMP_PEER_DRAIN_GRACE{std::chrono::seconds{10}};
+constexpr double TEMP_PEER_SLOW_RATIO{0.25};
 constexpr uint32_t MIN_SILENT_DROPS{4};
 constexpr double SILENT_DROP_EWMA_ALPHA{1.0 / 32.0};
 } // namespace
@@ -880,8 +883,11 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
     return result;
 }
 
-std::optional<PeerId> BlockDownloadScheduler::SelectSlowTempPeerToRotate(std::span<const PeerId> temp_peers, std::chrono::microseconds now)
+std::vector<PeerId> BlockDownloadScheduler::SelectSlowTempPeersToRotate(std::span<const PeerId> temp_peers, std::chrono::microseconds now, size_t max_concurrent)
 {
+    std::vector<PeerId> to_disconnect;
+    if (max_concurrent == 0 || temp_peers.empty()) return to_disconnect;
+
     double drain_bps = 0.0;
     double drain_blocks_ps = 0.0;
     double best_peer_bps = 0.0;
@@ -890,60 +896,82 @@ std::optional<PeerId> BlockDownloadScheduler::SelectSlowTempPeerToRotate(std::sp
     std::chrono::microseconds min_rtt{0};
     ComputeDrainRates(drain_bps, drain_blocks_ps, best_peer_bps, known_fast_peers, max_fast_rtt, min_rtt);
 
-    // Scale the rotation, draining, and goodput-window horizon up on very slow links
-    // (worse than Tor, where a single average block can take 30+ seconds) so healthy
+    // Scale the rotation, silence, draining, and goodput-window horizons up on very slow
+    // links (worse than Tor, where a single average block can take 30+ seconds) so healthy
     // helpers have time to deliver multiple blocks before being judged silent or slow.
-    auto rotate_window = TEMP_PEER_ROTATE_MIN_AGE;
+    std::chrono::microseconds link_scale{0};
     if (best_peer_bps > 0.0) {
         const double est_block = std::max(m_avg_block_bytes, MIN_EST_BLOCK_BYTES);
         const auto best_block_us = std::chrono::microseconds{
             static_cast<int64_t>((est_block * 1'000'000.0) / best_peer_bps)
         };
-        rotate_window = std::max(TEMP_PEER_ROTATE_MIN_AGE, (min_rtt + best_block_us) * 4);
+        link_scale = (min_rtt + best_block_us) * 4;
     }
+    const auto rotate_window = std::max(TEMP_PEER_ROTATE_MIN_AGE, link_scale);
+    const auto silent_window = std::max(TEMP_PEER_SILENT_ROTATE_AGE, link_scale);
+    const auto drain_grace = std::max(TEMP_PEER_DRAIN_GRACE, link_scale);
 
-    // Finish rotating any helper already in the draining state before picking another.
-    // A draining helper receives no new block requests and is disconnected once its
-    // in-flight blocks finish or once rotate_window elapses (handling wedged peers).
+    // Collect any already-draining helpers whose in-flight blocks finished or whose
+    // drain grace period elapsed, while counting helpers still actively draining.
+    size_t still_draining = 0;
     for (PeerId id : temp_peers) {
         auto it = m_peers.find(id);
         if (it == m_peers.end()) continue;
         const PeerState& peer = it->second;
         if (!peer.is_temp_ibd_helper || !peer.draining_for_rotation) continue;
-        if (peer.on_wire_blocks == 0 || now >= peer.draining_since + rotate_window) {
-            return id;
+        if (peer.on_wire_blocks == 0 || now >= peer.draining_since + drain_grace) {
+            to_disconnect.push_back(id);
+        } else {
+            ++still_draining;
         }
-        return std::nullopt;
     }
 
-    if (known_fast_peers == 0 || best_peer_bps <= 0.0) return std::nullopt;
+    if (known_fast_peers == 0 || best_peer_bps <= 0.0) return to_disconnect;
 
-    // Account live on-wire time and compute the reference goodput across all active peers
-    // over the same rolling window so comparisons remain dimensionless across link speeds.
-    double best_goodput_bps = 0.0;
+    // Account live on-wire time and compute the reference fast-tier goodput across all
+    // active peers over the same rolling window so comparisons stay dimensionless across
+    // link speeds while resisting a lone ultra-fast outlier.
+    std::vector<double> active_goodputs;
+    active_goodputs.reserve(m_peers.size());
     for (auto& [peer_id, p] : m_peers) {
         AccountPeerWireTime(p, now);
         if (!p.can_serve_blocks || p.draining_for_rotation || p.best_height <= m_tip_height || p.samples == 0) continue;
-        best_goodput_bps = std::max(best_goodput_bps, PeerGoodputBps(p, now));
+        const double gp = PeerGoodputBps(p, now);
+        if (gp > 0.0) active_goodputs.push_back(gp);
     }
-    if (best_goodput_bps <= 0.0) return std::nullopt;
+    if (active_goodputs.empty()) return to_disconnect;
 
-    PeerId worst_id = -1;
-    double worst_goodput = std::numeric_limits<double>::max();
+    std::sort(active_goodputs.begin(), active_goodputs.end(), std::greater<double>{});
+    const double best_goodput_bps = active_goodputs.front();
+    const double ref_goodput_bps = (active_goodputs.size() >= 3)
+        ? std::max(active_goodputs[2], best_goodput_bps * 0.5)
+        : best_goodput_bps;
+    const double slow_threshold_bps = ref_goodput_bps * TEMP_PEER_SLOW_RATIO;
+
+    struct SlowCandidate {
+        PeerId id;
+        double goodput;
+    };
+    std::vector<SlowCandidate> candidates;
 
     for (PeerId id : temp_peers) {
         auto it = m_peers.find(id);
         if (it == m_peers.end()) continue;
         const PeerState& peer = it->second;
-        if (!peer.is_temp_ibd_helper) continue;
+        if (!peer.is_temp_ibd_helper || peer.draining_for_rotation) continue;
+
+        if (peer.samples == 0) {
+            if (now >= peer.connected_at + silent_window) {
+                candidates.push_back(SlowCandidate{id, 0.0});
+            }
+            continue;
+        }
+
         if (now < peer.connected_at + rotate_window) continue;
 
-        // Silent helpers (samples == 0) report 0.0 goodput and are caught by the same
-        // relative threshold as slow helpers without needing a separate timeout branch.
-        const double goodput = PeerGoodputBps(peer, now);
-        if (goodput * 10.0 <= best_goodput_bps && goodput < worst_goodput) {
-            worst_goodput = goodput;
-            worst_id = id;
+        const double goodput = (peer.best_height <= m_tip_height) ? 0.0 : PeerGoodputBps(peer, now);
+        if (goodput <= slow_threshold_bps) {
+            candidates.push_back(SlowCandidate{id, goodput});
         }
     }
 
@@ -959,18 +987,35 @@ std::optional<PeerId> BlockDownloadScheduler::SelectSlowTempPeerToRotate(std::sp
         }
     }
 
-    if (worst_id == -1) return std::nullopt;
+    const size_t active_rotations = still_draining + to_disconnect.size();
+    const size_t budget = (max_concurrent > active_rotations) ? (max_concurrent - active_rotations) : 0;
+    if (budget == 0 || candidates.empty()) return to_disconnect;
 
-    PeerState& chosen = m_peers.at(worst_id);
-    if (chosen.on_wire_blocks == 0) {
-        return worst_id;
+    std::sort(candidates.begin(), candidates.end(), [](const SlowCandidate& a, const SlowCandidate& b) {
+        if (a.goodput != b.goodput) return a.goodput < b.goodput;
+        return a.id < b.id;
+    });
+
+    for (size_t i = 0; i < candidates.size() && i < budget; ++i) {
+        PeerState& chosen = m_peers.at(candidates[i].id);
+        if (chosen.on_wire_blocks == 0) {
+            to_disconnect.push_back(candidates[i].id);
+        } else {
+            // Drain busy helpers before disconnecting so in-flight blocks can complete cleanly
+            // instead of refusing rotation whenever on_wire_blocks > 0 on a check tick.
+            chosen.draining_for_rotation = true;
+            chosen.draining_since = now;
+        }
     }
 
-    // Drain busy helpers before disconnecting so in-flight blocks can complete cleanly
-    // instead of refusing rotation whenever on_wire_blocks > 0 on a check tick.
-    chosen.draining_for_rotation = true;
-    chosen.draining_since = now;
-    return std::nullopt;
+    return to_disconnect;
+}
+
+std::optional<PeerId> BlockDownloadScheduler::SelectSlowTempPeerToRotate(std::span<const PeerId> temp_peers, std::chrono::microseconds now)
+{
+    auto peers = SelectSlowTempPeersToRotate(temp_peers, now, /*max_concurrent=*/1);
+    if (peers.empty()) return std::nullopt;
+    return peers.front();
 }
 
 std::optional<BlockDownloadScheduler::PeerStats> BlockDownloadScheduler::GetPeerStats(PeerId id) const

@@ -2844,6 +2844,8 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         LogInfo("Fixed seeds are disabled\n");
     }
 
+    bool dial_helper_turn{true};
+    bool fast_refill_ibd{false};
     while (!m_interrupt_net->interrupted()) {
         if (add_addr_fetch) {
             add_addr_fetch = false;
@@ -2859,9 +2861,10 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
 
         ProcessAddrFetch();
 
-        if (!m_interrupt_net->sleep_for(500ms)) {
+        if (!m_interrupt_net->sleep_for(fast_refill_ibd ? 100ms : 500ms)) {
             return;
         }
+        fast_refill_ibd = false;
 
         PerformReconnections();
 
@@ -2977,35 +2980,38 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         bool anchor = false;
         bool fFeeler = false;
         bool temp_ibd_helper = false;
-        static constexpr int MAX_CONCURRENT_IBD_DIALS{4};
+        static constexpr int MAX_CONCURRENT_IBD_DIALS{32};
         int temp_ibd_batch_limit{0};
         std::optional<Network> preferred_net;
 
         // Determine what type of connection to open. Opening
         // BLOCK_RELAY connections to addresses from anchors.dat gets the highest
-        // priority. Then we open OUTBOUND_FULL_RELAY connections (interleaving
-        // temporary IBD block-relay helpers once at least two permanent full-relay
-        // peers are connected so permanent peer diversity always leads). Then we
-        // open permanent BLOCK_RELAY connections, followed by remaining temporary
-        // IBD helpers while in IBD.
+        // priority. Once at least two permanent full-relay peers are connected,
+        // fill temporary IBD block-relay helpers in full parallel batches while
+        // interleaving any remaining permanent full-relay and block-relay slots
+        // so neither helper ramp nor permanent peer diversity blocks the other.
 
         // Only consume anchors while the network is active; otherwise they would be
         // popped and then dropped by OpenNetworkConnection(), losing them for the
         // next activation and for the dump at shutdown.
         const bool have_anchors{fNetworkActive && WITH_LOCK(m_anchors_mutex, return !m_anchors.empty())};
         const int ibd_helper_target{m_ibd_block_relay_target.load(std::memory_order_relaxed)};
+        const bool need_permanent{nOutboundFullRelay < m_max_outbound_full_relay || nOutboundBlockRelay < m_max_outbound_block_relay};
+        const bool can_dial_ibd_helpers{nOutboundFullRelay >= 2 && nOutboundIBDHelper < ibd_helper_target};
         if (have_anchors && (nOutboundBlockRelay < m_max_outbound_block_relay)) {
             conn_type = ConnectionType::BLOCK_RELAY;
             anchor = true;
-        } else if (nOutboundFullRelay >= 2 && nOutboundFullRelay < m_max_outbound_full_relay &&
-                   nOutboundIBDHelper < ibd_helper_target && nOutboundIBDHelper < nOutboundFullRelay) {
+        } else if (can_dial_ibd_helpers && (dial_helper_turn || !need_permanent)) {
             conn_type = ConnectionType::BLOCK_RELAY;
             temp_ibd_helper = true;
-            temp_ibd_batch_limit = std::min(std::min(ibd_helper_target, nOutboundFullRelay) - nOutboundIBDHelper, MAX_CONCURRENT_IBD_DIALS);
+            temp_ibd_batch_limit = std::min(ibd_helper_target - nOutboundIBDHelper, MAX_CONCURRENT_IBD_DIALS);
+            dial_helper_turn = !need_permanent;
         } else if (nOutboundFullRelay < m_max_outbound_full_relay) {
             // OUTBOUND_FULL_RELAY
+            dial_helper_turn = true;
         } else if (nOutboundBlockRelay < m_max_outbound_block_relay) {
             conn_type = ConnectionType::BLOCK_RELAY;
+            dial_helper_turn = true;
         } else if (nOutboundIBDHelper < ibd_helper_target) {
             conn_type = ConnectionType::BLOCK_RELAY;
             temp_ibd_helper = true;
@@ -3087,11 +3093,12 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
                 }
             }
 
-            // If we didn't find an appropriate destination after trying 100 addresses fetched from addrman,
+            // If we didn't find enough appropriate destinations after scanning addrman,
             // stop this loop, and let the outer loop run again (which sleeps, adds seed nodes, recalculates
             // already-connected network ranges, ...) before trying new addrman addresses.
+            const int max_tries{temp_ibd_helper ? std::max(100, temp_ibd_batch_limit * 16) : 100};
             nTries++;
-            if (nTries > 100)
+            if (nTries > max_tries)
                 break;
 
             CAddress addr;
@@ -3210,7 +3217,11 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
                 }
                 if (!candidates.empty()) {
                     grant.Release();
-                    DialTempIBDHelpersBatch(candidates, std::chrono::milliseconds{nConnectTimeout});
+                    const auto helper_timeout{std::min(std::chrono::milliseconds{nConnectTimeout}, std::chrono::milliseconds{2500})};
+                    const size_t connected{DialTempIBDHelpersBatch(candidates, helper_timeout)};
+                    if (connected > 0 && nOutboundIBDHelper + static_cast<int>(connected) < ibd_helper_target) {
+                        fast_refill_ibd = true;
+                    }
                 }
             }
         } else if (addrConnect.IsValid()) {

@@ -117,6 +117,8 @@ static constexpr auto CHAIN_SYNC_TIMEOUT{20min};
 static constexpr auto STALE_CHECK_INTERVAL{10min};
 /** How frequently to check for extra outbound peers and disconnect */
 static constexpr auto EXTRA_PEER_CHECK_INTERVAL{45s};
+/** How frequently to evaluate and rotate slow temporary IBD block-relay helpers */
+static constexpr auto TEMP_PEER_ROTATE_INTERVAL{5s};
 /** Minimum time an outbound-peer-eviction candidate must be connected for, in order to evict */
 static constexpr auto MINIMUM_CONNECT_TIME{30s};
 /** SHA256("main address relay")[0:8] */
@@ -667,6 +669,10 @@ private:
     /** If we have extra outbound peers, try to disconnect the one with the oldest block announcement */
     void EvictExtraOutboundPeers(NodeClock::time_point now) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
+    /** Evaluate and rotate slow or silent temporary IBD block-relay helpers */
+    void RotateSlowIBDHelpers() EXCLUSIVE_LOCKS_REQUIRED(!cs_main);
+    void RotateSlowIBDHelpersLocked() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
     /** Retrieve unbroadcast transactions from the mempool and reattempt sending to peers */
     void ReattemptInitialBroadcast(CScheduler& scheduler) EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_inv_to_send_mutex);
 
@@ -917,6 +923,8 @@ private:
 
     /** Next time to check for stale tip */
     std::chrono::seconds m_stale_tip_check_time GUARDED_BY(cs_main){0s};
+    /** Last time temporary IBD helper rotation ran */
+    std::chrono::microseconds m_last_temp_helper_rotate_at GUARDED_BY(cs_main){0};
 
     node::Warnings& m_warnings;
     TimeOffsets m_outbound_time_offsets{m_warnings};
@@ -2599,6 +2607,7 @@ void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
     m_connman.SetIBDBlockRelayActive(m_chainman.IsInitialBlockDownload());
     static_assert(EXTRA_PEER_CHECK_INTERVAL < STALE_CHECK_INTERVAL, "peer eviction timer should be less than stale tip check timer");
     scheduler.scheduleEvery([this] { this->CheckForStaleTipAndEvictPeers(); }, std::chrono::seconds{EXTRA_PEER_CHECK_INTERVAL});
+    scheduler.scheduleEvery([this] { this->RotateSlowIBDHelpers(); }, std::chrono::seconds{TEMP_PEER_ROTATE_INTERVAL});
 
     // schedule next run for 10-15 minutes in the future
     const auto delta = 10min + FastRandomContext().randrange<std::chrono::milliseconds>(5min);
@@ -6799,7 +6808,7 @@ void PeerManagerImpl::EvictExtraOutboundPeers(NodeClock::time_point now)
     }
 
     // Manage temporary IBD block-relay helpers: tear them down cleanly once IBD
-    // exits, and rotate at most one persistently slow or silent temporary helper
+    // exits, and rotate persistently slow or silent temporary helpers concurrently
     // while IBD is active. Permanent peers are never rotated for speed.
     const bool in_ibd{m_chainman.IsInitialBlockDownload()};
     m_connman.SetIBDBlockRelayActive(in_ibd);
@@ -6814,28 +6823,7 @@ void PeerManagerImpl::EvictExtraOutboundPeers(NodeClock::time_point now)
             }
         });
     } else {
-        std::vector<node::PeerId> temp_helpers;
-        m_connman.ForEachNode([&](CNode* pnode) {
-            if (pnode->IsTempIBDHelperConn() && !pnode->fDisconnect) {
-                temp_helpers.push_back(pnode->GetId());
-            }
-        });
-        if (!temp_helpers.empty()) {
-            const auto current_us{GetTime<std::chrono::microseconds>()};
-            if (const auto slow_id{m_block_download_scheduler.SelectSlowTempPeerToRotate(temp_helpers, current_us)}) {
-                // SelectSlowTempPeerToRotate() already drains busy helpers before returning
-                // them (or allows disconnect once the drain grace period expires on a wedged peer).
-                m_connman.ForNode(*slow_id, [&](CNode* pnode) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
-                    AssertLockHeld(::cs_main);
-                    if (pnode->IsTempIBDHelperConn()) {
-                        LogDebug(BCLog::NET, "rotating slow temporary IBD helper peer=%d\n", pnode->GetId());
-                        pnode->fDisconnect = true;
-                        return true;
-                    }
-                    return false;
-                });
-            }
-        }
+        RotateSlowIBDHelpersLocked();
     }
 
     // Check whether we have too many outbound-full-relay peers
@@ -6901,6 +6889,49 @@ void PeerManagerImpl::EvictExtraOutboundPeers(NodeClock::time_point now)
                 m_connman.SetTryNewOutboundPeer(false);
             }
         }
+    }
+}
+
+void PeerManagerImpl::RotateSlowIBDHelpers()
+{
+    if (!m_chainman.IsInitialBlockDownload()) return;
+    LOCK(cs_main);
+    RotateSlowIBDHelpersLocked();
+}
+
+void PeerManagerImpl::RotateSlowIBDHelpersLocked()
+{
+    AssertLockHeld(::cs_main);
+    if (!m_chainman.IsInitialBlockDownload()) return;
+
+    const auto current_us{GetTime<std::chrono::microseconds>()};
+    const auto cooldown_us{std::chrono::duration_cast<std::chrono::microseconds>(TEMP_PEER_ROTATE_INTERVAL)};
+    if (m_last_temp_helper_rotate_at != std::chrono::microseconds{0} &&
+        current_us < m_last_temp_helper_rotate_at + cooldown_us) {
+        return;
+    }
+    m_last_temp_helper_rotate_at = current_us;
+
+    std::vector<node::PeerId> temp_helpers;
+    m_connman.ForEachNode([&](CNode* pnode) {
+        if (pnode->IsTempIBDHelperConn() && !pnode->fDisconnect) {
+            temp_helpers.push_back(pnode->GetId());
+        }
+    });
+    if (temp_helpers.empty()) return;
+
+    for (const node::PeerId slow_id : m_block_download_scheduler.SelectSlowTempPeersToRotate(temp_helpers, current_us)) {
+        // SelectSlowTempPeersToRotate() drains busy helpers before returning them
+        // (or allows disconnect once the drain grace period expires on a wedged peer).
+        m_connman.ForNode(slow_id, [&](CNode* pnode) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+            AssertLockHeld(::cs_main);
+            if (pnode->IsTempIBDHelperConn()) {
+                LogDebug(BCLog::NET, "rotating slow temporary IBD helper peer=%d\n", pnode->GetId());
+                pnode->fDisconnect = true;
+                return true;
+            }
+            return false;
+        });
     }
 }
 

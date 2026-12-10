@@ -185,12 +185,13 @@ public:
 
     /**
      * Evaluate temporary IBD helper peers by two-window loaded goodput (delivered bytes
-     * divided by active on-wire time) and return at most one helper ready to disconnect.
-     *
-     * Busy helpers enter a draining state (stopping new block assignments) and are
-     * returned once their in-flight blocks finish or the drain grace period elapses.
+     * divided by active on-wire time) and return up to `max_concurrent` helpers ready
+     * to disconnect (draining busy slow helpers concurrently before disconnecting).
      * Permanent peers are never drained or returned.
      */
+    std::vector<PeerId> SelectSlowTempPeersToRotate(std::span<const PeerId> temp_peers, std::chrono::microseconds now, size_t max_concurrent = 8);
+
+    /** Convenience wrapper returning at most one slow helper ready to disconnect. */
     std::optional<PeerId> SelectSlowTempPeerToRotate(std::span<const PeerId> temp_peers, std::chrono::microseconds now);
 
     /** Query current scheduler state for diagnostics and testing. */
