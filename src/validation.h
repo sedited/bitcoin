@@ -725,6 +725,9 @@ struct ConnectBlockResult {
     //! The serialized size of `undo`, when it was measured ahead of FinishConnectBlock() (a window block's
     //! worker does, so that the connector thread need not walk the undo data).
     std::optional<uint32_t> undo_size;
+    //! Pre-serialized on-disk undo record (storage header + undo + checksum) built on a connect worker so
+    //! the single-threaded effects executor only performs the disk write.
+    std::shared_ptr<DataStream> serialized_undo;
     int num_inputs{0};
     int64_t sigops_cost{0};
     //! True when the block failed CheckBlock() before any UTXO work was done.

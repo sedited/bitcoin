@@ -2588,7 +2588,12 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman,
         m_txreconciliation = std::make_unique<TxReconciliationTracker>(TXRECONCILIATION_VERSION);
     }
     // No threads where the connect pool has fewer than two workers: every block stays on the message handler.
-    if (!m_opts.blocks_on_message_handler && m_chainman.m_connect_pool->WorkersCount() >= 2) m_receive_pool->Start(RECEIVE_THREADS);
+    // On many-core hosts, scale the receive pool with connect workers (up to 16) so 10G+ IBD
+    // block deserialization and disk writes do not saturate a fixed 5-thread pool.
+    if (!m_opts.blocks_on_message_handler && m_chainman.m_connect_pool->WorkersCount() >= 2) {
+        const int recv_threads{std::clamp<int>(static_cast<int>(m_chainman.m_connect_pool->WorkersCount()) / 4, RECEIVE_THREADS, 16)};
+        m_receive_pool->Start(recv_threads);
+    }
 }
 
 PeerManagerImpl::~PeerManagerImpl()

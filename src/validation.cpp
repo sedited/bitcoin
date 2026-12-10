@@ -3085,40 +3085,75 @@ bool Chainstate::FinishConnectBlock(const CBlock& block, BlockValidationState& s
     if (pindex->GetUndoPos().IsNull()) {
         const uint32_t undo_size{result.undo_size ? *result.undo_size : static_cast<uint32_t>(GetSerializeSize(result.undo))};
         const FlatFilePos pos{m_blockman.ClaimUndoPos(*pindex, undo_size)};
-        auto undo{std::make_shared<const CBlockUndo>(std::move(result.undo))};
-        result.queued_undo = undo;
-        // An undo file this write completes is synced right after it, inside the same effect, so that no
-        // write-out run queued later commits its undo data as written before the file is synced; where the
-        // block file is left only after this claim, the sync is queued behind the write then
-        // (BlockManager::FindNextBlockPos()).
-        m_blockman.m_effects.Enqueue(
-            [&blockman = m_blockman, undo, prev_hash{pindex->pprev->GetBlockHash()}, pos, crash{m_blockman.m_opts.test_crash_before_undo_write}, finishes{m_blockman.UndoFileFinishedBy(*pindex, pos)}]() -> bool {
-                if (crash) std::abort();
-                // WriteBlockUndoAt() raises the fatal error itself where the file cannot be opened or closed, or
-                // the disk has no room for it.
-                // A write that fails in between throws: caught here, as nothing above an effect catches.
-                bool written{false};
-                const auto failure{util::RunWorkerTask({"Block undo write failed"}, [&] { written = blockman.WriteBlockUndoAt(*undo, prev_hash, pos); })};
-                if (failure) {
-                    LogError("%s", failure->what);
-                    blockman.m_opts.notifications.fatalError(_("Failed to write undo data."));
-                }
-                if (written) {
-                    if (finishes) blockman.FinishUndoFile(*finishes);
-                    return true;
-                }
-                // The block is connected in memory already, and a fatal error is raised. Its coins must
-                // not reach the database without the undo data that takes them back: no write of the
-                // chainstate is made from here on, and the next start connects the block again.
-                blockman.m_undo_write_failed = true;
-                return false;
-            },
-            [&blockman = m_blockman, pindex, data_pos{FlatFilePos{pos.nFile, pos.nPos + node::STORAGE_HEADER_BYTES}}](bool written) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
-                AssertLockHeld(::cs_main);
-                blockman.UndoWriteSettled(*pindex);
-                if (written) blockman.OnUndoWritten(*pindex, data_pos);
-            },
-            undo_size);
+        const auto finishes{m_blockman.UndoFileFinishedBy(*pindex, pos)};
+        const bool crash{m_blockman.m_opts.test_crash_before_undo_write};
+        if (result.serialized_undo) {
+            auto serialized_undo{std::move(result.serialized_undo)};
+            if (!result.undo.vtxundo.empty()) {
+                // Free the unserialized undo structure on a connect worker instead of the connector
+                // or single-threaded effects executor.
+                (void)m_chainman.m_connect_pool->Submit([undo = std::move(result.undo)]() mutable { undo = {}; });
+            }
+            m_blockman.m_effects.Enqueue(
+                [&blockman = m_blockman, serialized_undo, pos, crash, finishes]() -> bool {
+                    if (crash) std::abort();
+                    bool written{false};
+                    const auto failure{util::RunWorkerTask({"Block undo write failed"}, [&] {
+                        written = blockman.WriteBlockUndoRawAt(std::span<std::byte>{serialized_undo->data(), serialized_undo->size()}, pos);
+                    })};
+                    if (failure) {
+                        LogError("%s", failure->what);
+                        blockman.m_opts.notifications.fatalError(_("Failed to write undo data."));
+                    }
+                    if (written) {
+                        if (finishes) blockman.FinishUndoFile(*finishes);
+                        return true;
+                    }
+                    blockman.m_undo_write_failed = true;
+                    return false;
+                },
+                [&blockman = m_blockman, pindex, data_pos{FlatFilePos{pos.nFile, pos.nPos + node::STORAGE_HEADER_BYTES}}](bool written) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+                    AssertLockHeld(::cs_main);
+                    blockman.UndoWriteSettled(*pindex);
+                    if (written) blockman.OnUndoWritten(*pindex, data_pos);
+                },
+                undo_size);
+        } else {
+            auto undo{std::make_shared<const CBlockUndo>(std::move(result.undo))};
+            result.queued_undo = undo;
+            // An undo file this write completes is synced right after it, inside the same effect, so that no
+            // write-out run queued later commits its undo data as written before the file is synced; where the
+            // block file is left only after this claim, the sync is queued behind the write then
+            // (BlockManager::FindNextBlockPos()).
+            m_blockman.m_effects.Enqueue(
+                [&blockman = m_blockman, undo, prev_hash{pindex->pprev->GetBlockHash()}, pos, crash, finishes]() -> bool {
+                    if (crash) std::abort();
+                    // WriteBlockUndoAt() raises the fatal error itself where the file cannot be opened or closed, or
+                    // the disk has no room for it.
+                    // A write that fails in between throws: caught here, as nothing above an effect catches.
+                    bool written{false};
+                    const auto failure{util::RunWorkerTask({"Block undo write failed"}, [&] { written = blockman.WriteBlockUndoAt(*undo, prev_hash, pos); })};
+                    if (failure) {
+                        LogError("%s", failure->what);
+                        blockman.m_opts.notifications.fatalError(_("Failed to write undo data."));
+                    }
+                    if (written) {
+                        if (finishes) blockman.FinishUndoFile(*finishes);
+                        return true;
+                    }
+                    // The block is connected in memory already, and a fatal error is raised. Its coins must
+                    // not reach the database without the undo data that takes them back: no write of the
+                    // chainstate is made from here on, and the next start connects the block again.
+                    blockman.m_undo_write_failed = true;
+                    return false;
+                },
+                [&blockman = m_blockman, pindex, data_pos{FlatFilePos{pos.nFile, pos.nPos + node::STORAGE_HEADER_BYTES}}](bool written) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+                    AssertLockHeld(::cs_main);
+                    blockman.UndoWriteSettled(*pindex);
+                    if (written) blockman.OnUndoWritten(*pindex, data_pos);
+                },
+                undo_size);
+        }
     } else if (!result.undo.vtxundo.empty()) {
         // Undo data that is not written, which a window block kept for a take-back (RunWindowValidation()): freed
         // on a worker of the connect pool, not on this thread, which every block passes through. It is thousands
@@ -4721,10 +4756,18 @@ void Chainstate::RunWindowValidation(StagedConnect& s, WindowSync& sync) noexcep
             input_coins = {};
             if (ok) {
                 PrepareCommit(s, s.pindex->nHeight, *in.block, result.undo);
-                // The undo data, here so that the connector thread, which every block passes through, does not:
-                // measured if it is to be written. It is kept either way until the block is published: a
-                // take-back puts the block's spent coins back from it (TakeBackCommit()).
-                if (s.write_undo) result.undo_size = static_cast<uint32_t>(GetSerializeSize(result.undo));
+                // Pre-serialize the on-disk undo record (storage header + undo + SHA256 checksum)
+                // here on the connect worker so neither the connector nor the single-threaded
+                // effects executor walks or hashes CBlockUndo. `result.undo` is still retained
+                // until publication in case a take-back needs its spent coins (TakeBackCommit()).
+                if (s.write_undo && s.pindex->pprev) {
+                    uint32_t undo_size{0};
+                    auto serialized{m_blockman.SerializeBlockUndoRecord(result.undo, s.pindex->pprev->GetBlockHash(), undo_size)};
+                    result.undo_size = undo_size;
+                    result.serialized_undo = std::make_shared<DataStream>(std::move(serialized));
+                } else if (s.write_undo) {
+                    result.undo_size = static_cast<uint32_t>(GetSerializeSize(result.undo));
+                }
             }
         })};
         if (failure) {

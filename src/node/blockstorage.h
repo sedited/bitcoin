@@ -581,7 +581,9 @@ public:
      * first; ReadBlockUndo() does so itself when the position is not set yet.
      */
     [[nodiscard]] FlatFilePos ClaimUndoPos(CBlockIndex& block, uint32_t undo_size) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    [[nodiscard]] DataStream SerializeBlockUndoRecord(const CBlockUndo& blockundo, const uint256& prev_block_hash, uint32_t& undo_size_out) const;
     [[nodiscard]] bool WriteBlockUndoAt(const CBlockUndo& blockundo, const uint256& prev_block_hash, FlatFilePos pos);
+    [[nodiscard]] bool WriteBlockUndoRawAt(std::span<std::byte> record, FlatFilePos pos);
     void OnUndoWritten(CBlockIndex& block, const FlatFilePos& data_pos) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     /**
      * Where the block's undo file ends when the undo write claimed at `pos` is the file's last (its block file

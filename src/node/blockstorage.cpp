@@ -1170,6 +1170,42 @@ FlatFilePos BlockManager::ClaimUndoPos(CBlockIndex& block, uint32_t undo_size)
     return pos;
 }
 
+DataStream BlockManager::SerializeBlockUndoRecord(const CBlockUndo& blockundo, const uint256& prev_block_hash, uint32_t& undo_size_out) const
+{
+    DataStream ss{};
+    ss << GetParams().MessageStart() << uint32_t{0};
+    ss << blockundo;
+    const uint32_t undo_size{static_cast<uint32_t>(ss.size() - STORAGE_HEADER_BYTES)};
+    SpanWriter{std::span<std::byte>{ss.data() + sizeof(MessageStartChars), sizeof(uint32_t)}} << undo_size;
+    HashWriter hasher{};
+    hasher << prev_block_hash;
+    hasher.write(std::span<const std::byte>{ss.data(), ss.size()}.subspan(STORAGE_HEADER_BYTES, undo_size));
+    ss << hasher.GetHash();
+    undo_size_out = undo_size;
+    return ss;
+}
+
+bool BlockManager::WriteBlockUndoRawAt(std::span<std::byte> record, FlatFilePos pos)
+{
+    if (!Preallocate(m_undo_prealloc, m_undo_file_seq, pos, record.size())) {
+        m_opts.notifications.fatalError(_("Disk space is too low!"));
+        return false;
+    }
+    AutoFile file{OpenUndoFile(pos)};
+    if (file.IsNull()) {
+        LogError("OpenUndoFile failed for %s while writing block undo", pos.ToString());
+        m_opts.notifications.fatalError(_("Failed to write undo data."));
+        return false;
+    }
+    file.write_buffer(record);
+    if (file.fclose() != 0) {
+        LogError("Failed to close block undo file %s: %s", pos.ToString(), SysErrorString(errno));
+        m_opts.notifications.fatalError(_("Failed to close block undo file."));
+        return false;
+    }
+    return true;
+}
+
 bool BlockManager::WriteBlockUndoAt(const CBlockUndo& blockundo, const uint256& prev_block_hash, FlatFilePos pos)
 {
     const auto blockundo_size{static_cast<uint32_t>(GetSerializeSize(blockundo))};
