@@ -31,14 +31,13 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool 
         cfg.window_blocks = 1024;
         cfg.max_ahead_bytes = 0; // window_blocks governs prune disk target
     } else {
-        // At 8-10 Gbps (~1.1 GB/s), 8 GiB is only ~7s of lookahead, so brief heavy-block
-        // connect slowdowns throttle the entire download pool. For large caches (>= 1 GiB),
-        // use 24 GiB of on-disk NVMe/page-cache lookahead (BlockCache bounds RAM separately)
-        // so 20+ seconds of wire cushion absorbs connect jitter without stalling downloads.
+        // At 8-10 Gbps (~1.1 GB/s) with 2.5-3.0 MiB peak blocks, 32 GiB of on-disk
+        // NVMe/page-cache lookahead (BlockCache bounds RAM separately) provides ~28s
+        // of wire cushion so brief heavy-block connect slowdowns never stall downloads.
         cfg.max_ahead_bytes = std::max<uint64_t>(
             256_MiB,
             block_cache_bytes >= 1024_MiB
-                ? static_cast<uint64_t>(block_cache_bytes) * 24
+                ? static_cast<uint64_t>(block_cache_bytes) * 32
                 : static_cast<uint64_t>(block_cache_bytes) * 4);
         // Size the download window primarily by total bytes (max_ahead_bytes) rather than a
         // small fixed block count. High-RAM nodes (>= 512 MiB BlockCache) allocate a generous
@@ -809,8 +808,9 @@ void BlockDownloadScheduler::ComputeDrainRates(double& drain_bps, double& drain_
     for (const auto& [peer_id, p] : m_peers) {
         if (!p.can_serve_blocks || p.draining_for_rotation || p.best_height <= m_tip_height) continue;
         ++active_download_peers;
-        if (p.samples == 0) continue;
-        min_rtt = std::min(min_rtt, p.rtt);
+        if (p.has_rtt || p.samples > 0) {
+            min_rtt = std::min(min_rtt, p.rtt);
+        }
     }
     if (min_rtt == std::chrono::microseconds::max()) {
         min_rtt = DEFAULT_RTT;
@@ -1224,8 +1224,30 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
         const auto t_need = std::chrono::microseconds{static_cast<int64_t>(need_s * 1'000'000.0)};
 
         bool eligible = false;
-        if (is_fast_tier || known_fast_peers == 0) {
+        if (is_fast_tier) {
             eligible = true;
+        } else if (known_fast_peers == 0) {
+            // During initial IBD bootstrap (before any peer has delivered a block), ping
+            // measurements from header sync already distinguish low-RTT clearnet peers from
+            // high-RTT/slow peers. Keep high-RTT peers off the immediate frontier [tip+1..tip+2048]
+            // so 200+ slow peers do not lock the first few thousand blocks in second #1.
+            const auto bootstrap_rtt_limit = std::max(min_rtt * 4, std::chrono::microseconds{80'000});
+            const bool defer_bootstrap_high_rtt = peer.has_rtt &&
+                min_rtt < std::chrono::milliseconds{250} &&
+                peer.rtt > bootstrap_rtt_limit &&
+                window_end > m_tip_height + 2048 &&
+                h <= m_tip_height + 2048;
+            if (!defer_bootstrap_high_rtt) {
+                eligible = true;
+            } else {
+                fallback_tail_probe_height = h;
+                const int target_h = std::min(window_end, m_tip_height + 2049);
+                if (target_h > h + 1) {
+                    ahead_bytes += static_cast<uint64_t>(target_h - h) * est_block;
+                    h = target_h - 1;
+                    continue;
+                }
+            }
         } else {
             const auto eta = (slot_bytes == est_block) ? cur_peer_eta : BatchBlockEta(peer, 1, slot_bytes);
             if (static_cast<double>(eta.count()) <= m_config.placement_safety * static_cast<double>(t_need.count())) {

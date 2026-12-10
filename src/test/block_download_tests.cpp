@@ -48,7 +48,7 @@ BOOST_AUTO_TEST_CASE(config_for_node)
 
     const auto high_node = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false);
     BOOST_CHECK_EQUAL(high_node.window_blocks, 131072);
-    BOOST_CHECK_EQUAL(high_node.max_ahead_bytes, 24576_MiB);
+    BOOST_CHECK_EQUAL(high_node.max_ahead_bytes, 32768_MiB);
     BOOST_CHECK_EQUAL(high_node.max_global_inflight_bytes, 6144_MiB);
     BOOST_CHECK_EQUAL(high_node.max_peer_inflight_bytes, 3072_MiB);
     BOOST_CHECK_EQUAL(high_node.max_peer_inflight_blocks, 512);
@@ -1110,6 +1110,30 @@ BOOST_AUTO_TEST_CASE(o1_placement_jump_large_byte_window)
     BOOST_REQUIRE(!sel.heights.empty());
     BOOST_CHECK_GT(sel.heights.front(), 100);
     BOOST_CHECK_LE(stored_checks, 10);
+}
+
+BOOST_AUTO_TEST_CASE(bootstrap_high_rtt_peer_deferred_off_frontier)
+{
+    BlockDownloadConfig cfg = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false);
+    BlockDownloadScheduler sched{cfg};
+
+    std::chrono::microseconds now{100s};
+    sched.AddPeer(1, /*is_temp_ibd_helper=*/true, now); // low-RTT clearnet peer (10ms)
+    sched.AddPeer(2, /*is_temp_ibd_helper=*/true, now); // high-RTT peer (400ms)
+    sched.UpdatePeerRtt(1, 10ms);
+    sched.UpdatePeerRtt(2, 400ms);
+    sched.UpdatePeerChain(1, 50000);
+    sched.UpdatePeerChain(2, 50000);
+
+    // Before any delivery samples exist, high-RTT peer 2 must be placed past the
+    // immediate bootstrap frontier (> 2048), leaving block 1 for low-RTT peer 1.
+    auto sel_slow = sched.SelectBlocksForPeer(2, 50000, 16, now);
+    BOOST_REQUIRE_EQUAL(sel_slow.heights.size(), 1U);
+    BOOST_CHECK_GT(sel_slow.heights.front(), 2048);
+
+    auto sel_fast = sched.SelectBlocksForPeer(1, 50000, 16, now);
+    BOOST_REQUIRE_EQUAL(sel_fast.heights.size(), 1U);
+    BOOST_CHECK_EQUAL(sel_fast.heights.front(), 1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
