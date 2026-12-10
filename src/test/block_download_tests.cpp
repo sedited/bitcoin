@@ -48,28 +48,29 @@ BOOST_AUTO_TEST_CASE(config_for_node)
 
     const auto high_node = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false);
     BOOST_CHECK_EQUAL(high_node.window_blocks, 131072);
-    BOOST_CHECK_EQUAL(high_node.max_ahead_bytes, 8192_MiB);
-    BOOST_CHECK_EQUAL(high_node.max_global_inflight_bytes, 4096_MiB);
-    BOOST_CHECK_EQUAL(high_node.max_peer_inflight_bytes, 2048_MiB);
+    BOOST_CHECK_EQUAL(high_node.max_ahead_bytes, 24576_MiB);
+    BOOST_CHECK_EQUAL(high_node.max_global_inflight_bytes, 6144_MiB);
+    BOOST_CHECK_EQUAL(high_node.max_peer_inflight_bytes, 3072_MiB);
     BOOST_CHECK_EQUAL(high_node.max_peer_inflight_blocks, 512);
 
     const auto server_node = BlockDownloadConfig::ForNode(4096_MiB, /*pruned=*/false);
-    BOOST_CHECK_EQUAL(server_node.max_global_inflight_bytes, 16384_MiB);
-    BOOST_CHECK_EQUAL(server_node.max_peer_inflight_bytes, 8192_MiB);
+    BOOST_CHECK_EQUAL(server_node.max_global_inflight_bytes, 24576_MiB);
+    BOOST_CHECK_EQUAL(server_node.max_peer_inflight_bytes, 12288_MiB);
 
     // Lone fast download peer gets the full global in-flight budget; adding a second
     // download peer restores the per-peer half-global cap.
-    BlockDownloadScheduler sched{high_node};
+    const auto half_gb_node = BlockDownloadConfig::ForNode(512_MiB, /*pruned=*/false);
+    BlockDownloadScheduler sched{half_gb_node};
     std::chrono::microseconds now{100s};
     sched.AddPeer(1, /*is_temp_ibd_helper=*/false, now);
     sched.UpdatePeerRtt(1, 10ms);
     sched.UpdatePeerChain(1, 5000);
     sched.RecordBlockRequested(1, 1, now, 4_MiB);
     sched.OnBlockReceived(1, 1, 4_MiB, now + 10ms + 1ms, /*stored=*/true); // capped at MAX_REASONABLE_BPS (2 GiB/s)
-    BOOST_CHECK_EQUAL(sched.ComputePeerByteBudget(1), 2052_MiB);
+    BOOST_CHECK_EQUAL(sched.ComputePeerByteBudget(1), 1536_MiB);
     sched.AddPeer(2, /*is_temp_ibd_helper=*/false, now);
     sched.UpdatePeerChain(2, 5000);
-    BOOST_CHECK_EQUAL(sched.ComputePeerByteBudget(1), 2048_MiB);
+    BOOST_CHECK_EQUAL(sched.ComputePeerByteBudget(1), 768_MiB);
 }
 
 BOOST_AUTO_TEST_CASE(ramp_up_and_slow_down)

@@ -31,13 +31,14 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool 
         cfg.window_blocks = 1024;
         cfg.max_ahead_bytes = 0; // window_blocks governs prune disk target
     } else {
-        // At 8-10 Gbps (~1.1 GB/s), 4 GiB is only ~3.6s of lookahead. For large caches
-        // (>= 1 GiB), use 8 GiB of on-disk lookahead (BlockCache bounds RAM separately)
-        // so slow/unknown tail probes have >7s before reaching the frontier.
+        // At 8-10 Gbps (~1.1 GB/s), 8 GiB is only ~7s of lookahead, so brief heavy-block
+        // connect slowdowns throttle the entire download pool. For large caches (>= 1 GiB),
+        // use 24 GiB of on-disk NVMe/page-cache lookahead (BlockCache bounds RAM separately)
+        // so 20+ seconds of wire cushion absorbs connect jitter without stalling downloads.
         cfg.max_ahead_bytes = std::max<uint64_t>(
             256_MiB,
             block_cache_bytes >= 1024_MiB
-                ? static_cast<uint64_t>(block_cache_bytes) * 8
+                ? static_cast<uint64_t>(block_cache_bytes) * 24
                 : static_cast<uint64_t>(block_cache_bytes) * 4);
         // Size the download window primarily by total bytes (max_ahead_bytes) rather than a
         // small fixed block count. High-RAM nodes (>= 512 MiB BlockCache) allocate a generous
@@ -66,7 +67,7 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool 
     cfg.max_global_inflight_bytes = std::max<uint64_t>(
         32_MiB,
         (!pruned && block_cache_bytes >= 1024_MiB)
-            ? (cache_ref * 4)
+            ? (cache_ref * 6)
             : ((!pruned && block_cache_bytes >= 512_MiB) ? (cache_ref * 3) : cache_ref));
     // Size the per-peer byte cap relative to the global in-flight budget (half of global,
     // floor 32 MiB) and the per-peer block cap to 1/8 of the window so no single peer
@@ -718,16 +719,16 @@ int BlockDownloadScheduler::ComputePeerBlockBudget(PeerId id) const
     int64_t per_block_us = std::max<int64_t>(peer.ewma_delivery_time.count(), 1);
     int max_blocks = m_config.max_peer_inflight_blocks;
     const bool large_blocks = (m_avg_block_bytes >= 64.0 * 1024.0);
+    if (!m_drain_cache_valid) {
+        double d1, d2, d3;
+        int i1;
+        std::chrono::microseconds t1, t2;
+        ComputeDrainRates(d1, d2, d3, i1, t1, t2);
+    }
     if (large_blocks) {
         const double bps = PeerBandwidthBps(peer);
         const int64_t byte_block_us = (bps > 0.0) ? static_cast<int64_t>((m_avg_block_bytes * 1'000'000.0) / bps) : 1;
         per_block_us = std::max(per_block_us, byte_block_us);
-        if (!m_drain_cache_valid) {
-            double d1, d2, d3;
-            int i1;
-            std::chrono::microseconds t1, t2;
-            ComputeDrainRates(d1, d2, d3, i1, t1, t2);
-        }
         // In a multi-peer pool with substantial blocks (>= 64 KiB), cap any single peer's
         // block count at 128 (~192 MiB at 1.5 MiB/block = >1.5 Gbps per peer) so a bursty
         // peer cannot hoard 400+ blocks before stalling, while a lone LAN peer keeps the
@@ -735,6 +736,10 @@ int BlockDownloadScheduler::ComputePeerBlockBudget(PeerId id) const
         if (m_cached_active_download_peers > 1) {
             max_blocks = std::min(max_blocks, 128);
         }
+    } else if (m_cached_active_download_peers > 1) {
+        // Also bound tiny-block multi-peer queues to 256 blocks so a peer that stalls
+        // right as block sizes transition upward does not lock 512 consecutive blocks.
+        max_blocks = std::min(max_blocks, 256);
     }
     int64_t count = 1 + (pipeline.count() / per_block_us);
     // Exponential slow-start ramp: prevent a newly probed peer from jumping from 1 block
@@ -931,6 +936,7 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
     // slots past the hedging horizon skip hash lookups and floating-point math.
     const double hedge_bps = (m_connect_bps > 0.0) ? m_connect_bps : drain_bps;
     const double hedge_blocks_ps = (m_connect_blocks_ps > 0.0) ? m_connect_blocks_ps : drain_blocks_ps;
+    bool frontier_owner_long_quiet = false;
     const auto single_est_eta = is_fast_tier ? SingleBlockEta(peer, est_block) : std::chrono::microseconds{0};
     auto cur_peer_eta = (!is_fast_tier && known_fast_peers > 0) ? BatchBlockEta(peer, 1, est_block) : std::chrono::microseconds{0};
     bool can_hedge_behind_frontier = m_config.enable_hedging && is_fast_tier && !global_inflight_full && !peer_pipeline_full;
@@ -1020,6 +1026,14 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
                 const auto head_owner_it = m_peers.find(first_inflight_owner);
                 head_stalling = (head_owner_it != m_peers.end() && head_owner_it->second.is_stalling);
                 if (head_stalling) can_hedge_behind_frontier = false;
+                if (h == m_tip_height + 1 && !head_stalling) {
+                    const auto req_at = slot.owners[0].requested_at;
+                    auto quiet_ref = req_at;
+                    if (head_owner_it != m_peers.end() && head_owner_it->second.last_delivery_at > quiet_ref) {
+                        quiet_ref = head_owner_it->second.last_delivery_at;
+                    }
+                    frontier_owner_long_quiet = (now >= quiet_ref + std::chrono::seconds{2});
+                }
             }
 
             const bool is_frontier = (h == first_inflight_height);
@@ -1044,8 +1058,11 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
                 slot.num_owners >= 1 && slot.num_owners < max_owners_for_hedge && !already_owned_by_us &&
                 h >= peer.min_available_height && !(peer_cannot_serve && peer_cannot_serve(h)) &&
                 CanHedgeBytes(slot_bytes)) {
-                const double need_s = (hedge_bps > 0.0 && hedge_blocks_ps > 0.0)
-                    ? std::max(static_cast<double>(ahead_bytes) / hedge_bps, static_cast<double>(blocks_ahead) / hedge_blocks_ps)
+                const bool same_long_quiet_owner = frontier_owner_long_quiet && slot.owners[0].peer_id == first_inflight_owner;
+                const double eff_hedge_bps = same_long_quiet_owner ? drain_bps : hedge_bps;
+                const double eff_hedge_blocks_ps = same_long_quiet_owner ? drain_blocks_ps : hedge_blocks_ps;
+                const double need_s = (eff_hedge_bps > 0.0 && eff_hedge_blocks_ps > 0.0)
+                    ? std::max(static_cast<double>(ahead_bytes) / eff_hedge_bps, static_cast<double>(blocks_ahead) / eff_hedge_blocks_ps)
                     : 0.0;
                 const auto t_need = std::chrono::microseconds{static_cast<int64_t>(need_s * 1'000'000.0)};
                 const auto our_eta = is_frontier ? BatchBlockEta(peer, 1, slot_bytes) : single_est_eta;
