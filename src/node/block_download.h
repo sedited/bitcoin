@@ -272,6 +272,7 @@ private:
     bool CanHedgeBytes(uint64_t est_bytes) const;
 
     void InvalidateScanCache() { m_scan_cache_valid = false; }
+    void AdvanceScanCacheFirstInFlight(int start_h);
 
     BlockDownloadConfig m_config;
     int m_tip_height{0};

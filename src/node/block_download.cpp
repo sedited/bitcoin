@@ -33,11 +33,17 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool 
     } else {
         cfg.max_ahead_bytes = std::max<uint64_t>(256_MiB, static_cast<uint64_t>(block_cache_bytes) * 4);
         // Derive the height ring size continuously from max_ahead_bytes at a 256 KiB
-        // baseline block size instead of a fixed step ladder, bounded to [1024, 8192]
-        // so small caches preserve Bitcoin Core's 1024-block window and large caches
-        // keep per-pass ring scans bounded.
+        // baseline block size instead of a fixed step ladder, bounded to [1024, 16384]
+        // so small caches preserve Bitcoin Core's 1024-block window while high-RAM hosts
+        // can pipeline 100+ peers across tiny early-chain blocks without hitting the wall.
         const uint64_t target_blocks{cfg.max_ahead_bytes / (256 * 1024)};
-        cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, 1024, 8192));
+        cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, 1024, 16384));
+        if (block_cache_bytes >= 512_MiB) {
+            // Shorter per-peer FIFO queue (1.0s instead of 1.5s) keeps high-speed peers
+            // 10-50x RTT pipeline-saturated while making frontier hedges trigger and land
+            // faster when a peer stalls.
+            cfg.target_pipeline_time = std::chrono::milliseconds{1000};
+        }
     }
 
     const uint64_t cache_ref{block_cache_bytes == 0 ? uint64_t{64_MiB} : static_cast<uint64_t>(block_cache_bytes)};
@@ -239,6 +245,21 @@ void BlockDownloadScheduler::SetPeerStalling(PeerId id, bool stalling)
     it->second.is_stalling = stalling;
 }
 
+void BlockDownloadScheduler::AdvanceScanCacheFirstInFlight(int start_h)
+{
+    m_scan_cache_first_inflight_h = -1;
+    m_scan_cache_first_inflight_owner = -1;
+    const int scan_from = std::max(start_h, m_first_unstored_height);
+    for (int h = scan_from; h < m_scan_cache_first_needed; ++h) {
+        const Slot& s = SlotForHeight(h);
+        if (s.height == h && s.state == SlotState::IN_FLIGHT && s.num_owners > 0) {
+            m_scan_cache_first_inflight_h = h;
+            m_scan_cache_first_inflight_owner = s.owners[0].peer_id;
+            return;
+        }
+    }
+}
+
 void BlockDownloadScheduler::AdvanceTip(int new_tip_height, uint64_t connected_bytes, std::chrono::microseconds now)
 {
     if (new_tip_height <= m_tip_height) return;
@@ -277,6 +298,9 @@ void BlockDownloadScheduler::AdvanceTip(int new_tip_height, uint64_t connected_b
             if (h < m_first_unstored_height) {
                 m_prefix_stored_bytes = (m_prefix_stored_bytes >= slot.est_bytes) ? (m_prefix_stored_bytes - slot.est_bytes) : 0;
             }
+            if (m_scan_cache_valid && h < m_scan_cache_first_needed) {
+                m_scan_cache_ahead_bytes = (m_scan_cache_ahead_bytes >= slot.est_bytes) ? (m_scan_cache_ahead_bytes - slot.est_bytes) : 0;
+            }
             ClearSlot(slot);
         }
     }
@@ -285,7 +309,16 @@ void BlockDownloadScheduler::AdvanceTip(int new_tip_height, uint64_t connected_b
         m_first_unstored_height = m_tip_height + 1;
         m_prefix_stored_bytes = 0;
     }
-    InvalidateScanCache();
+    if (m_scan_cache_valid) {
+        if (m_scan_cache_first_needed <= m_tip_height) {
+            m_scan_cache_first_needed = m_tip_height + 1;
+            m_scan_cache_ahead_bytes = 0;
+            m_scan_cache_first_inflight_h = -1;
+            m_scan_cache_first_inflight_owner = -1;
+        } else if (m_scan_cache_first_inflight_h != -1 && m_scan_cache_first_inflight_h <= m_tip_height) {
+            AdvanceScanCacheFirstInFlight(m_tip_height + 1);
+        }
+    }
 }
 
 void BlockDownloadScheduler::ResetTip(int new_tip_height)
@@ -349,7 +382,21 @@ void BlockDownloadScheduler::MarkBlockStored(int height, uint64_t block_bytes, s
             ? (m_prefix_stored_bytes - prev_est_bytes + slot.est_bytes)
             : slot.est_bytes;
     }
-    InvalidateScanCache();
+    if (m_scan_cache_valid) {
+        if (height < m_scan_cache_first_needed) {
+            if (slot.est_bytes != prev_est_bytes) {
+                m_scan_cache_ahead_bytes = (m_scan_cache_ahead_bytes >= prev_est_bytes)
+                    ? (m_scan_cache_ahead_bytes - prev_est_bytes + slot.est_bytes)
+                    : slot.est_bytes;
+            }
+            if (height == m_scan_cache_first_inflight_h) {
+                AdvanceScanCacheFirstInFlight(height + 1);
+            }
+        } else if (height == m_scan_cache_first_needed) {
+            m_scan_cache_ahead_bytes += slot.est_bytes;
+            ++m_scan_cache_first_needed;
+        }
+    }
 }
 
 bool BlockDownloadScheduler::ConsumeSilentDropper(PeerId id)
@@ -391,6 +438,7 @@ void BlockDownloadScheduler::RecordBlockRequested(PeerId id, int height, std::ch
             peer.wire_active_since = now;
             peer.delivery_from_request = true;
         }
+        const uint32_t prev_slot_est = slot.est_bytes;
         slot.owners[slot.num_owners++] = InFlightOwner{
             .peer_id = id,
             .requested_at = now,
@@ -419,7 +467,15 @@ void BlockDownloadScheduler::RecordBlockRequested(PeerId id, int height, std::ch
                 m_scan_cache_ahead_bytes += bytes;
                 ++m_scan_cache_first_needed;
             } else if (height < m_scan_cache_first_needed) {
-                InvalidateScanCache();
+                if (slot.est_bytes != prev_slot_est) {
+                    m_scan_cache_ahead_bytes = (m_scan_cache_ahead_bytes >= prev_slot_est)
+                        ? (m_scan_cache_ahead_bytes - prev_slot_est + slot.est_bytes)
+                        : slot.est_bytes;
+                }
+                if (m_scan_cache_first_inflight_h == -1 || height < m_scan_cache_first_inflight_h) {
+                    m_scan_cache_first_inflight_h = height;
+                    m_scan_cache_first_inflight_owner = slot.owners[0].peer_id;
+                }
             }
         }
     }
@@ -482,14 +538,35 @@ void BlockDownloadScheduler::OnBlockReceived(PeerId id, int height, uint64_t blo
             break;
         }
     }
+    const uint32_t prev_slot_est = slot.est_bytes;
     slot.est_bytes = static_cast<uint32_t>(std::min<uint64_t>(block_bytes, std::numeric_limits<uint32_t>::max()));
+    if (slot.est_bytes == 0) {
+        slot.est_bytes = static_cast<uint32_t>(std::clamp<double>(m_avg_block_bytes, MIN_EST_BLOCK_BYTES, static_cast<double>(std::numeric_limits<uint32_t>::max())));
+    }
     slot.state = SlotState::RECEIVED;
     slot.received_from = id;
 
     if (stored) {
+        if (m_scan_cache_valid && height < m_scan_cache_first_needed && slot.est_bytes != prev_slot_est) {
+            m_scan_cache_ahead_bytes = (m_scan_cache_ahead_bytes >= prev_slot_est)
+                ? (m_scan_cache_ahead_bytes - prev_slot_est + slot.est_bytes)
+                : slot.est_bytes;
+        }
         MarkBlockStored(height, block_bytes, now);
-    } else {
-        InvalidateScanCache();
+    } else if (m_scan_cache_valid) {
+        if (height < m_scan_cache_first_needed) {
+            if (slot.est_bytes != prev_slot_est) {
+                m_scan_cache_ahead_bytes = (m_scan_cache_ahead_bytes >= prev_slot_est)
+                    ? (m_scan_cache_ahead_bytes - prev_slot_est + slot.est_bytes)
+                    : slot.est_bytes;
+            }
+            if (height == m_scan_cache_first_inflight_h) {
+                AdvanceScanCacheFirstInFlight(height + 1);
+            }
+        } else if (height == m_scan_cache_first_needed) {
+            m_scan_cache_ahead_bytes += slot.est_bytes;
+            ++m_scan_cache_first_needed;
+        }
     }
 }
 
@@ -799,14 +876,14 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
         const int blocks_ahead = h - m_tip_height - 1;
 
         if (slot.state == SlotState::STORED || slot.state == SlotState::RECEIVED) {
+            if (slot.est_bytes == 0) {
+                slot.est_bytes = static_cast<uint32_t>(std::min<uint64_t>(est_block, std::numeric_limits<uint32_t>::max()));
+            }
             if (slot.state == SlotState::STORED && h == m_first_unstored_height) {
-                if (slot.est_bytes == 0) {
-                    slot.est_bytes = static_cast<uint32_t>(std::min<uint64_t>(est_block, std::numeric_limits<uint32_t>::max()));
-                }
                 m_prefix_stored_bytes += slot.est_bytes;
                 ++m_first_unstored_height;
             }
-            ahead_bytes += slot_bytes;
+            ahead_bytes += slot.est_bytes;
             if (building_scan_cache && !scan_cache_seen_needed) {
                 cache_first_needed = h + 1;
                 cache_ahead_bytes = ahead_bytes;
@@ -902,15 +979,21 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
                                     const auto block_us = std::chrono::microseconds{
                                         static_cast<int64_t>(std::max(wire_us, static_cast<double>(std::max<int64_t>(owner_state.ewma_delivery_time.count(), 1))))
                                     };
-                                    // Treat a peer as stalled once silent past both TCP loss recovery
+                                    // Treat a peer as stalled once silent past TCP loss recovery
                                     // (4 * owner_rtt, capped for the immediate frontier relative to
-                                    // min_rtt so a multi-second RTT peer cannot stall the tip for 20s)
-                                    // and two of its own block intervals.
+                                    // min_rtt), two of its own block intervals (capped at 1.5s when
+                                    // tip+1 itself is blocked), and a 200ms floor so tiny-block
+                                    // jitter does not trigger spurious hedge storms.
+                                    static constexpr std::chrono::microseconds MIN_STALL_FLOOR{std::chrono::milliseconds{200}};
+                                    const bool tip_blocked_now = (h == m_tip_height + 1);
                                     const auto rtt_stall = is_frontier ? std::min(owner_rtt * 4, max_frontier_rtt_stall) : (owner_rtt * 4);
-                                    const auto stall_threshold = std::max(rtt_stall, block_us * 2);
+                                    const auto block_stall = tip_blocked_now
+                                        ? std::min(block_us * 2, std::max(min_rtt * 8, std::chrono::microseconds{1'500'000}))
+                                        : (block_us * 2);
+                                    const auto stall_threshold = std::max({rtt_stall, block_stall, MIN_STALL_FLOOR});
                                     owner_stalled = (owner_quiet >= stall_threshold);
                                     if (is_frontier) {
-                                        const auto min_wait = std::min(owner_rtt, std::chrono::microseconds{500'000});
+                                        const auto min_wait = std::min(owner_rtt, tip_blocked_now ? std::chrono::microseconds{250'000} : std::chrono::microseconds{500'000});
                                         if (elapsed >= min_wait) {
                                             const auto expected_head = (delivered_since == 0 ? owner_rtt : std::chrono::microseconds{0}) + block_us;
                                             const auto head_rem = (owner_quiet < expected_head)
@@ -940,11 +1023,13 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
                         }
 
                         // When a frontier owner has already gone silent past stall_threshold,
-                        // hedge promptly once silence exceeds 1.25x our ETA (or hedge_eta_ratio
-                        // if tighter) instead of waiting 2x a full 1.5s pipeline (~3s).
-                        const double eff_ratio = (is_frontier && owner_stalled)
-                            ? std::min(m_config.hedge_eta_ratio, 1.25)
-                            : m_config.hedge_eta_ratio;
+                        // rescue tip+1 at 1.0x our ETA (or 1.25x for near-frontier) instead
+                        // of waiting 2x a full pipeline.
+                        const double eff_ratio = (h == m_tip_height + 1 && owner_stalled)
+                            ? std::min(m_config.hedge_eta_ratio, 1.0)
+                            : ((is_frontier && owner_stalled)
+                                ? std::min(m_config.hedge_eta_ratio, 1.25)
+                                : m_config.hedge_eta_ratio);
                         const bool this_owner_too_slow = skipped_ahead ||
                             static_cast<double>(owner_rem.count()) > eff_ratio * static_cast<double>(compare_eta.count());
                         if (!this_owner_too_slow) {
@@ -1133,10 +1218,10 @@ std::vector<PeerId> BlockDownloadScheduler::SelectSlowTempPeersToRotate(std::spa
     std::sort(active_goodputs.begin(), active_goodputs.end(), std::greater<double>{});
     const double best_goodput_bps = active_goodputs.front();
     // In large IBD helper pools (>= 16 active peers), anchor slow-peer rotation to the
-    // 75th-percentile peer rather than a single ultra-fast outlier so healthy 40-150 Mbps
-    // peers are retained instead of churned for unknown peers.
+    // 87.5th-percentile peer (e.g. ~#12 out of 96-128) so healthy 50-500 Mbps peers are
+    // retained while slower 10-40 Mbps campers steadily rotate out to discover fast peers.
     const double ref_goodput_bps = (active_goodputs.size() >= 16)
-        ? active_goodputs[active_goodputs.size() / 4]
+        ? active_goodputs[active_goodputs.size() / 8]
         : ((active_goodputs.size() >= 3)
             ? std::max(active_goodputs[2], best_goodput_bps * 0.5)
             : best_goodput_bps);

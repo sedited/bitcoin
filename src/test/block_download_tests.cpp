@@ -47,7 +47,7 @@ BOOST_AUTO_TEST_CASE(config_for_node)
     BOOST_CHECK_EQUAL(mid_node.max_peer_inflight_blocks, 512);
 
     const auto high_node = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false);
-    BOOST_CHECK_EQUAL(high_node.window_blocks, 8192);
+    BOOST_CHECK_EQUAL(high_node.window_blocks, 16384);
     BOOST_CHECK_EQUAL(high_node.max_ahead_bytes, 4096_MiB);
     BOOST_CHECK_EQUAL(high_node.max_global_inflight_bytes, 3072_MiB);
     BOOST_CHECK_EQUAL(high_node.max_peer_inflight_bytes, 1536_MiB);
@@ -66,7 +66,7 @@ BOOST_AUTO_TEST_CASE(config_for_node)
     sched.UpdatePeerChain(1, 5000);
     sched.RecordBlockRequested(1, 1, now, 4_MiB);
     sched.OnBlockReceived(1, 1, 4_MiB, now + 10ms + 1ms, /*stored=*/true); // capped at MAX_REASONABLE_BPS (2 GiB/s)
-    BOOST_CHECK_EQUAL(sched.ComputePeerByteBudget(1), 3072_MiB);
+    BOOST_CHECK_EQUAL(sched.ComputePeerByteBudget(1), 2052_MiB);
     sched.AddPeer(2, /*is_temp_ibd_helper=*/false, now);
     sched.UpdatePeerChain(2, 5000);
     BOOST_CHECK_EQUAL(sched.ComputePeerByteBudget(1), 1536_MiB);
