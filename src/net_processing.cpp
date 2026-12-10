@@ -492,6 +492,7 @@ struct CNodeState {
     //! Rolling count of recent Stall started events during IBD (evicts trickling-staller temp helpers).
     int m_recent_stall_count{0};
     std::chrono::microseconds m_recent_stall_window_start{0us};
+    std::chrono::microseconds m_last_stall_event_at{0us};
     std::list<QueuedBlock> vBlocksInFlight;
     //! When the first entry in vBlocksInFlight started downloading. Don't care when vBlocksInFlight is empty.
     std::chrono::microseconds m_downloading_since{0us};
@@ -1052,7 +1053,7 @@ private:
      * flight from that peer (to avoid one peer's network traffic from
      * affecting another's state).
      */
-    void RemoveBlockRequest(const uint256& hash, std::optional<NodeId> from_peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    void RemoveBlockRequest(const uint256& hash, std::optional<NodeId> from_peer, std::optional<NodeId> delivered_by = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /* Mark a block as in flight
      * Returns false, still setting pit, if the block was already in flight from the same peer
@@ -1182,7 +1183,7 @@ private:
     void ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool min_pow_checked);
     /** The housekeeping behind ChainstateManager::ProcessNewBlock(): the block's request and the record of
      *  its source. Returns `new_block`. */
-    bool BlockProcessed(const uint256& hash, bool new_block);
+    bool BlockProcessed(const uint256& hash, bool new_block, std::optional<NodeId> delivered_by = std::nullopt);
     /**
      * ProcessBlock() for a receive task, in the steps of ChainstateManager::ProcessNewBlock(): the block is
      * accepted here, on the task's receive pool thread; its write is made on a block I/O thread
@@ -1526,7 +1527,7 @@ bool PeerManagerImpl::IsBlockRequestedFromOutbound(const uint256& hash)
     return false;
 }
 
-void PeerManagerImpl::RemoveBlockRequest(const uint256& hash, std::optional<NodeId> from_peer)
+void PeerManagerImpl::RemoveBlockRequest(const uint256& hash, std::optional<NodeId> from_peer, std::optional<NodeId> delivered_by)
 {
     auto range = mapBlocksInFlight.equal_range(hash);
     if (range.first == range.second) {
@@ -1547,8 +1548,9 @@ void PeerManagerImpl::RemoveBlockRequest(const uint256& hash, std::optional<Node
 
         CNodeState& state = *Assert(State(node_id));
         const CBlockIndex* const removed_pindex{list_it->pindex};
+        const bool delivered_by_this_peer{!delivered_by || node_id == *delivered_by};
 
-        if (FirstOnTheWire(state.vBlocksInFlight) == list_it) {
+        if (delivered_by_this_peer && FirstOnTheWire(state.vBlocksInFlight) == list_it) {
             // First block on the queue was received, update the start download time for the next one
             state.m_downloading_since = std::max(state.m_downloading_since, GetTime<std::chrono::microseconds>());
         }
@@ -1558,8 +1560,13 @@ void PeerManagerImpl::RemoveBlockRequest(const uint256& hash, std::optional<Node
             // Last validated block on the queue for this peer was received.
             m_peers_downloading_from--;
         }
-        state.m_stalling_since = 0us;
-        m_block_download_scheduler.SetPeerStalling(node_id, false);
+        // Only clear stalling state when this peer actually delivered the block (or has no
+        // remaining in-flight blocks), so another peer winning a hedged frontier block cannot
+        // repeatedly reset a silent/stalling peer's 2-second disconnect timer.
+        if (delivered_by_this_peer || state.vBlocksInFlight.empty()) {
+            state.m_stalling_since = 0us;
+            m_block_download_scheduler.SetPeerStalling(node_id, false);
+        }
         if (IsInActiveDownloadWindow(removed_pindex)) {
             m_block_download_scheduler.OnBlockRequestCancelled(node_id, removed_pindex->nHeight);
         }
@@ -4614,10 +4621,10 @@ void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlo
     // (not where the tests keep blocks on the message handler, Options::blocks_on_message_handler).
     bool new_block{false};
     m_chainman.ProcessNewBlock(block, force_processing, min_pow_checked, &new_block, /*activate_async=*/!m_opts.blocks_on_message_handler);
-    if (BlockProcessed(block->GetHash(), new_block)) node.m_last_block_time = GetTime<std::chrono::seconds>();
+    if (BlockProcessed(block->GetHash(), new_block, node.GetId())) node.m_last_block_time = GetTime<std::chrono::seconds>();
 }
 
-bool PeerManagerImpl::BlockProcessed(const uint256& hash, bool new_block)
+bool PeerManagerImpl::BlockProcessed(const uint256& hash, bool new_block, std::optional<NodeId> delivered_by)
 {
     LOCK(cs_main);
     const CBlockIndex* const pindex{m_chainman.m_blockman.LookupBlockIndex(hash)};
@@ -4628,7 +4635,7 @@ bool PeerManagerImpl::BlockProcessed(const uint256& hash, bool new_block)
         // In case this block came from a different peer than we requested
         // from, we can erase the block request now anyway (as we just stored
         // this block to disk).
-        RemoveBlockRequest(hash, std::nullopt);
+        RemoveBlockRequest(hash, std::nullopt, delivered_by);
     } else {
         // A copy of a block stored before, or being stored, whose connection is still to come: the first
         // sender's record stays for that verdict, which erases it (BlockChecked()); this copy's sender was
@@ -4647,7 +4654,7 @@ bool PeerManagerImpl::ProcessBlockInStages(NodeId id, const std::shared_ptr<cons
     const uint256 hash{block->GetHash()};
     // What follows the last step made of the block.
     const auto processed{[this, id, hash, in] {
-        if (BlockProcessed(hash, in->new_block)) {
+        if (BlockProcessed(hash, in->new_block, id)) {
             m_connman.ForNode(id, [now = GetTime<std::chrono::seconds>()](CNode* connection) {
                 connection->m_last_block_time = now;
                 return true;
@@ -6307,7 +6314,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                 // process from some other peer.  We do this after calling
                 // ProcessNewBlock so that a malleated cmpctblock announcement
                 // can't be used to interfere with block relay.
-                RemoveBlockRequest(pblock->GetHash(), std::nullopt);
+                RemoveBlockRequest(pblock->GetHash(), std::nullopt, pfrom.GetId());
             }
         }
         return;
@@ -7999,11 +8006,14 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                     staller_state->m_stalling_since = current_time;
                     bool keep_hedging_open{false};
                     if (request_in_ibd) {
-                        if (staller_state->m_recent_stall_window_start == 0us || current_time > staller_state->m_recent_stall_window_start + 15s) {
-                            staller_state->m_recent_stall_window_start = current_time;
-                            staller_state->m_recent_stall_count = 1;
-                        } else {
-                            ++staller_state->m_recent_stall_count;
+                        if (staller_state->m_last_stall_event_at == 0us || current_time >= staller_state->m_last_stall_event_at + 1s) {
+                            staller_state->m_last_stall_event_at = current_time;
+                            if (staller_state->m_recent_stall_window_start == 0us || current_time > staller_state->m_recent_stall_window_start + 15s) {
+                                staller_state->m_recent_stall_window_start = current_time;
+                                staller_state->m_recent_stall_count = 1;
+                            } else {
+                                ++staller_state->m_recent_stall_count;
+                            }
                         }
                         m_block_download_scheduler.SetPeerPausedUntil(
                             staller, current_time + (staller_state->m_recent_stall_count >= 2 ? 15s : 5s));
