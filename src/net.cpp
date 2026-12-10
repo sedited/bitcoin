@@ -2980,7 +2980,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         bool anchor = false;
         bool fFeeler = false;
         bool temp_ibd_helper = false;
-        static constexpr int MAX_CONCURRENT_IBD_DIALS{128};
+        static constexpr int MAX_CONCURRENT_IBD_DIALS{192};
         static constexpr int IBD_DIAL_OVERSUBSCRIBE{3};
         int temp_ibd_needed{0};
         int temp_ibd_batch_limit{0};

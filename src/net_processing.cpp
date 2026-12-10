@@ -118,7 +118,7 @@ static constexpr auto STALE_CHECK_INTERVAL{10min};
 /** How frequently to check for extra outbound peers and disconnect */
 static constexpr auto EXTRA_PEER_CHECK_INTERVAL{45s};
 /** How frequently to evaluate and rotate slow temporary IBD block-relay helpers */
-static constexpr auto TEMP_PEER_ROTATE_INTERVAL{5s};
+static constexpr auto TEMP_PEER_ROTATE_INTERVAL{3s};
 /** Minimum time an outbound-peer-eviction candidate must be connected for, in order to evict */
 static constexpr auto MINIMUM_CONNECT_TIME{30s};
 /** SHA256("main address relay")[0:8] */
@@ -7009,7 +7009,7 @@ void PeerManagerImpl::RotateSlowIBDHelpersLocked()
 
     const int helper_target{m_connman.GetIBDBlockRelayTarget()};
     const bool allow_slow_rotation{helper_target <= 0 || temp_helpers.size() >= static_cast<size_t>((helper_target * 13) / 16)};
-    for (const node::PeerId slow_id : m_block_download_scheduler.SelectSlowTempPeersToRotate(temp_helpers, current_us, /*max_concurrent=*/16, allow_slow_rotation)) {
+    for (const node::PeerId slow_id : m_block_download_scheduler.SelectSlowTempPeersToRotate(temp_helpers, current_us, /*max_concurrent=*/48, allow_slow_rotation)) {
         // SelectSlowTempPeersToRotate() drains busy helpers before returning them
         // (or allows disconnect once the drain grace period expires on a wedged peer).
         m_connman.ForNode(slow_id, [&](CNode* pnode) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
@@ -7942,12 +7942,17 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         // read once, for how many and for whom.
         const bool request_in_ibd{m_chainman.IsInitialBlockDownload()};
         const int blocks_at_a_time{request_in_ibd ? std::max(1, m_block_download_scheduler.ComputePeerBlockBudget(node.GetId())) : MAX_BLOCKS_IN_TRANSIT_PER_PEER};
+        const int initial_on_the_wire{static_cast<int>(std::ranges::count_if(state.vBlocksInFlight, [](const QueuedBlock& block) { return !block.with_pool; }))};
         auto get_inflight_budget = [&state, blocks_at_a_time]() {
             const auto on_the_wire{std::ranges::count_if(state.vBlocksInFlight, [](const QueuedBlock& block) { return !block.with_pool; })};
             return std::max(0, blocks_at_a_time - static_cast<int>(on_the_wire));
         };
         const bool emergency_frontier_hedge{request_in_ibd && m_block_download_scheduler.CanConsiderEmergencyFrontierHedge(node.GetId(), current_time)};
-        if (CanServeBlocks(peer) && can_request_blocks_from_peer && ((sync_blocks_and_headers_from_peer && !IsLimitedPeer(peer)) || !request_in_ibd) && (get_inflight_budget() > 0 || emergency_frontier_hedge)) {
+        // During IBD, batch getdata refills once a pipelined peer's wire queue drops to
+        // <= 75% of its target budget (while always allowing immediate frontier hedges),
+        // avoiding single-block getdata churn on every arrival across 256+ helpers.
+        const bool needs_ibd_refill{!request_in_ibd || initial_on_the_wire < 4 || initial_on_the_wire * 4 <= blocks_at_a_time * 3};
+        if (CanServeBlocks(peer) && can_request_blocks_from_peer && ((sync_blocks_and_headers_from_peer && !IsLimitedPeer(peer)) || !request_in_ibd) && ((initial_on_the_wire < blocks_at_a_time && needs_ibd_refill) || emergency_frontier_hedge)) {
             std::vector<const CBlockIndex*> vToDownload;
             std::vector<const CBlockIndex*> vHedgedDownload;
             NodeId staller = -1;

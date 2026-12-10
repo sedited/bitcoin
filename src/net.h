@@ -77,7 +77,7 @@ inline constexpr int MAX_ADDNODE_CONNECTIONS = 8;
 /** Maximum number of block-relay-only outgoing connections */
 inline constexpr int MAX_BLOCK_RELAY_ONLY_CONNECTIONS = 2;
 /** Maximum number of temporary block-relay-only helper connections opened during IBD */
-inline constexpr int MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS = 128;
+inline constexpr int MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS = 256;
 /** Maximum number of feeler connections */
 inline constexpr int MAX_FEELER_CONNECTIONS = 1;
 /** Maximum number of private broadcast connections */
@@ -85,7 +85,7 @@ inline constexpr size_t MAX_PRIVATE_BROADCAST_CONNECTIONS{64};
 /** -listen default */
 inline constexpr bool DEFAULT_LISTEN = true;
 /** The maximum number of peer connections to maintain. */
-inline constexpr unsigned int DEFAULT_MAX_PEER_CONNECTIONS{256};
+inline constexpr unsigned int DEFAULT_MAX_PEER_CONNECTIONS{512};
 /** Maximum value of -maxconnections */
 inline constexpr int MAX_PEER_CONNECTIONS{2'000};
 /** Default percentage of inbound connection slots that tx-relaying peers can use */

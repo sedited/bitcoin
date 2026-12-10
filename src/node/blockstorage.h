@@ -771,7 +771,7 @@ public:
     };
     BlockBytes ReadBlockBytes(const FlatFilePos& pos) const;
     //! The threads that make the block file I/O for which no order is needed (RunBlockIO()).
-    static constexpr int BLOCK_IO_THREADS{8};
+    static constexpr int BLOCK_IO_THREADS{12};
     /**
      * Run `io` on one of the block I/O threads, in no order with anything else. Reading or writing a block's
      * bytes blocks the thread it is made on, so it is given threads that do nothing else: the caller's
