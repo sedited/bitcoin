@@ -13,6 +13,7 @@
 #include <sync.h>
 #include <util/fs.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -46,6 +47,10 @@ protected:
     //! The pair of heads (new, old) of the marker WriteRun() wrote last and left open: on disk, with the
     //! best block erased. Unset whenever that is not known to be what the database holds.
     std::optional<std::pair<uint256, uint256>> m_open_marker GUARDED_BY(m_marker_mutex);
+    //! True while no DB_COIN entries have ever existed in m_db (e.g. cold IBD before the first flush).
+    //! Avoids contending on LevelDB's internal mutex for lookups into an empty coin database
+    //! (such as parallel BIP30 HaveAnyOutput checks across window workers).
+    std::atomic<bool> m_empty_coins{false};
 public:
     explicit CCoinsViewDB(DBParams db_params, CoinsViewOptions options);
     ~CCoinsViewDB() override;

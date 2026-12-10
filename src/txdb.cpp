@@ -70,7 +70,10 @@ bool PutCoin(CDBBatch& batch, const CoinWrite& write)
 CCoinsViewDB::CCoinsViewDB(DBParams db_params, CoinsViewOptions options) :
     m_db_params{std::move(db_params)},
     m_options{std::move(options)},
-    m_db{std::make_unique<CDBWrapper>(m_db_params)} { }
+    m_db{std::make_unique<CDBWrapper>(m_db_params)}
+{
+    m_empty_coins.store(!Cursor()->Valid(), std::memory_order_release);
+}
 
 CCoinsViewDB::~CCoinsViewDB()
 {
@@ -84,6 +87,7 @@ CCoinsViewDB::~CCoinsViewDB()
 
 std::optional<Coin> CCoinsViewDB::GetCoin(const COutPoint& outpoint) const
 {
+    if (m_empty_coins.load(std::memory_order_acquire)) return std::nullopt;
     Coin coin;
     const CDBWrapper::ReadStatus res = m_db->TryRead(CoinEntry(&outpoint), coin);
     if (!res) {
@@ -111,6 +115,7 @@ std::optional<Coin> CCoinsViewDB::PeekCoin(const COutPoint& outpoint) const
 
 bool CCoinsViewDB::HaveCoin(const COutPoint& outpoint) const
 {
+    if (m_empty_coins.load(std::memory_order_acquire)) return false;
     return m_db->Exists(CoinEntry(&outpoint));
 }
 
@@ -168,6 +173,9 @@ void CCoinsViewDB::BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block
             if (it->second.coin.IsSpent()) {
                 batch.Erase(entry);
             } else {
+                if (m_empty_coins.load(std::memory_order_relaxed)) {
+                    m_empty_coins.store(false, std::memory_order_release);
+                }
                 batch.Write(entry, it->second.coin);
             }
         }
@@ -235,6 +243,9 @@ void CCoinsViewDB::WriteRun(const std::vector<CoinWrite>& writes, const uint256&
     }};
     size_t erased{0};
     for (const CoinWrite& write : writes) {
+        if (write.coin && m_empty_coins.load(std::memory_order_relaxed)) {
+            m_empty_coins.store(false, std::memory_order_release);
+        }
         erased += PutCoin(batch, write);
         if (batch.ApproximateSize() > m_options.batch_write_bytes) {
             LogDebug(BCLog::COINDB, "Writing partial run batch of %.2f MiB", batch.ApproximateSize() / double(1_MiB));
@@ -264,7 +275,12 @@ void CCoinsViewDB::WriteRun(const std::vector<CoinWrite>& writes, const uint256&
 void CCoinsViewDB::WriteCoins(const std::vector<CoinWrite>& writes)
 {
     CDBBatch batch(*m_db);
-    for (const CoinWrite& write : writes) PutCoin(batch, write);
+    for (const CoinWrite& write : writes) {
+        if (write.coin && m_empty_coins.load(std::memory_order_relaxed)) {
+            m_empty_coins.store(false, std::memory_order_release);
+        }
+        PutCoin(batch, write);
+    }
     LogDebug(BCLog::COINDB, "Writing %u coins outside a run (%.2f MiB)", (unsigned int)writes.size(), batch.ApproximateSize() / double(1_MiB));
     m_db->WriteBatch(batch);
 }
