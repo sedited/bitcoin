@@ -7942,7 +7942,8 @@ bool PeerManagerImpl::SendMessages(CNode& node)
             const auto on_the_wire{std::ranges::count_if(state.vBlocksInFlight, [](const QueuedBlock& block) { return !block.with_pool; })};
             return std::max(0, blocks_at_a_time - static_cast<int>(on_the_wire));
         };
-        if (CanServeBlocks(peer) && can_request_blocks_from_peer && ((sync_blocks_and_headers_from_peer && !IsLimitedPeer(peer)) || !request_in_ibd) && get_inflight_budget() > 0) {
+        const bool emergency_frontier_hedge{request_in_ibd && m_block_download_scheduler.CanConsiderEmergencyFrontierHedge(node.GetId(), current_time)};
+        if (CanServeBlocks(peer) && can_request_blocks_from_peer && ((sync_blocks_and_headers_from_peer && !IsLimitedPeer(peer)) || !request_in_ibd) && (get_inflight_budget() > 0 || emergency_frontier_hedge)) {
             std::vector<const CBlockIndex*> vToDownload;
             std::vector<const CBlockIndex*> vHedgedDownload;
             NodeId staller = -1;

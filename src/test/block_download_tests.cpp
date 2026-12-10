@@ -978,4 +978,54 @@ BOOST_AUTO_TEST_CASE(hedging_does_not_duplicate_healthy_non_frontier_pipeline)
     BOOST_CHECK_EQUAL(sel.heights[0], h + 39);
 }
 
+BOOST_AUTO_TEST_CASE(emergency_frontier_hedge_caps_high_rtt_unknown_owner)
+{
+    BlockDownloadConfig cfg = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false);
+    BlockDownloadScheduler sched{cfg};
+
+    std::chrono::microseconds now{100s};
+    sched.AddPeer(1, /*is_temp_ibd_helper=*/false, now); // ultra-fast outlier (80 MB/s)
+    sched.AddPeer(2, /*is_temp_ibd_helper=*/false, now); // solid peer (25 MB/s = 31% of best)
+    sched.AddPeer(3, /*is_temp_ibd_helper=*/true, now);  // newly connected 5s-RTT unknown helper
+    for (PeerId id : {PeerId{1}, PeerId{2}, PeerId{3}}) sched.UpdatePeerChain(id, 5000);
+    sched.UpdatePeerRtt(1, 20ms);
+    sched.UpdatePeerRtt(2, 25ms);
+    sched.UpdatePeerRtt(3, 5000ms);
+
+    constexpr uint32_t BLOCK_1M{1_MiB};
+    int h = 1;
+    for (int i = 0; i < 4; ++i) {
+        sched.RecordBlockRequested(1, h, now, BLOCK_1M);
+        now += (i == 0 ? 20ms : 0ms) + 12500us; // ~80 MB/s
+        sched.OnBlockReceived(1, h, BLOCK_1M, now, /*stored=*/true);
+        ++h;
+    }
+    for (int i = 0; i < 4; ++i) {
+        sched.RecordBlockRequested(2, h, now, BLOCK_1M);
+        now += (i == 0 ? 25ms : 0ms) + 40ms; // ~25 MB/s
+        sched.OnBlockReceived(2, h, BLOCK_1M, now, /*stored=*/true);
+        ++h;
+    }
+    sched.AdvanceTip(h - 1, 8 * BLOCK_1M, now);
+
+    // Unknown 5s-RTT helper 3 owns frontier block h.
+    const int frontier_h = h;
+    sched.RecordBlockRequested(3, frontier_h, now, BLOCK_1M);
+
+    // Fill peer 2's full pipeline so peer_pipeline_full is true.
+    const int p2_budget = sched.ComputePeerBlockBudget(2);
+    for (int i = 1; i <= p2_budget; ++i) {
+        sched.RecordBlockRequested(2, frontier_h + i, now, BLOCK_1M);
+    }
+
+    // After 2.5s (well below 4 * 5s = 20s, above capped 2s frontier floor), even pipeline-full
+    // peer 2 (31% of best peer) is allowed to consider and fire an emergency frontier hedge.
+    now += 2500ms;
+    BOOST_CHECK(sched.CanConsiderEmergencyFrontierHedge(2, now));
+    auto sel_em = sched.SelectBlocksForPeer(2, 5000, 128, now);
+    BOOST_REQUIRE_EQUAL(sel_em.hedged_heights.size(), 1U);
+    BOOST_CHECK_EQUAL(sel_em.hedged_heights[0], frontier_h);
+    BOOST_CHECK(sel_em.heights.empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

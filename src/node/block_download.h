@@ -196,6 +196,8 @@ public:
 
     /** Query current scheduler state for diagnostics and testing. */
     int TipHeight() const { return m_tip_height; }
+    /** Fast O(1) check for whether a busy peer should still enter SelectBlocksForPeer() to consider an emergency frontier hedge. */
+    bool CanConsiderEmergencyFrontierHedge(PeerId id, std::chrono::microseconds now) const;
     uint64_t GlobalInFlightBytes() const { return m_global_inflight_bytes; }
     uint64_t TotalDeliveredBytes() const { return m_total_delivered_bytes; }
     uint64_t TotalHedgedBytes() const { return m_total_hedged_bytes; }
@@ -212,7 +214,7 @@ private:
         uint32_t est_bytes{0};
         uint8_t num_owners{0};
         PeerId received_from{-1};
-        std::array<InFlightOwner, 2> owners{};
+        std::array<InFlightOwner, 3> owners{};
     };
 
     struct PeerState {
@@ -269,6 +271,8 @@ private:
     void ComputeDrainRates(double& drain_bps, double& drain_blocks_ps, double& best_peer_bps, int& known_fast_peers, std::chrono::microseconds& max_fast_rtt, std::chrono::microseconds& min_rtt) const;
     bool CanHedgeBytes(uint64_t est_bytes) const;
 
+    void InvalidateScanCache() { m_scan_cache_valid = false; }
+
     BlockDownloadConfig m_config;
     int m_tip_height{0};
     size_t m_ring_mask{0};
@@ -289,6 +293,15 @@ private:
     std::chrono::microseconds m_first_download_at{0};
     int m_first_unstored_height{1};
     uint64_t m_prefix_stored_bytes{0};
+    // Cached prefix of contiguous non-NEEDED (STORED/RECEIVED/IN_FLIGHT) slots starting
+    // at m_tip_height + 1, invalidated on slot-state or byte-estimate mutations. Lets
+    // non-hedging peers and fast peers past the hedging horizon jump directly to the
+    // first NEEDED slot in O(1) instead of rescanning thousands of IN_FLIGHT slots.
+    bool m_scan_cache_valid{false};
+    int m_scan_cache_first_needed{1};
+    uint64_t m_scan_cache_ahead_bytes{0};
+    int m_scan_cache_first_inflight_h{-1};
+    PeerId m_scan_cache_first_inflight_owner{-1};
 };
 
 } // namespace node
