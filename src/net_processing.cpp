@@ -1811,8 +1811,7 @@ bool PeerManagerImpl::SelectIBDBlocksFromScheduler(
 
     auto is_stored = [this](int h) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         const CBlockIndex* pindex{IBDWindowIndexAt(h)};
-        if (!pindex) return false;
-        return (pindex->nStatus & BLOCK_HAVE_DATA) != 0 || m_chainman.ActiveChain().Contains(*pindex);
+        return pindex && (pindex->nStatus & BLOCK_HAVE_DATA) != 0;
     };
 
     auto sel = m_block_download_scheduler.SelectBlocksForPeer(

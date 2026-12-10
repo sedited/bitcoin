@@ -1074,4 +1074,41 @@ BOOST_AUTO_TEST_CASE(slow_start_and_frontier_hedge_fifo_guard)
     BOOST_CHECK(sel_deep.hedged_heights.empty());
 }
 
+BOOST_AUTO_TEST_CASE(o1_placement_jump_large_byte_window)
+{
+    BlockDownloadConfig cfg = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false);
+    BlockDownloadScheduler sched{cfg};
+
+    std::chrono::microseconds now{100s};
+    sched.AddPeer(1, /*is_temp_ibd_helper=*/false, now); // fast tiny-block peer
+    sched.AddPeer(2, /*is_temp_ibd_helper=*/true, now);  // slow peer
+    sched.UpdatePeerRtt(1, 10ms);
+    sched.UpdatePeerRtt(2, 200ms);
+    sched.UpdatePeerChain(1, 200000);
+    sched.UpdatePeerChain(2, 200000);
+
+    // Prime peer 1 as fast on 256-byte blocks and peer 2 as slow (500ms/block).
+    for (int h = 1; h <= 4; ++h) {
+        sched.RecordBlockRequested(1, h, now, 256);
+        now += 1ms;
+        sched.OnBlockReceived(1, h, 256, now, /*stored=*/true);
+    }
+    sched.RecordBlockRequested(2, 5, now, 256);
+    now += 500ms;
+    sched.OnBlockReceived(2, 5, 256, now, /*stored=*/true);
+    sched.AdvanceTip(5, 5 * 256, now);
+
+    // Selecting for slow peer 2 across the 131,072-slot byte window must jump in O(1)
+    // rather than scanning thousands of NEEDED slots.
+    int stored_checks = 0;
+    auto is_stored = [&](int) {
+        ++stored_checks;
+        return false;
+    };
+    auto sel = sched.SelectBlocksForPeer(2, 200000, 16, now, is_stored);
+    BOOST_REQUIRE(!sel.heights.empty());
+    BOOST_CHECK_GT(sel.heights.front(), 100);
+    BOOST_CHECK_LE(stored_checks, 10);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -217,8 +217,10 @@ void BlockDownloadScheduler::RemovePeer(PeerId id)
     const auto it = m_peers.find(id);
     if (it == m_peers.end()) return;
 
-    const int end_h = std::min(m_tip_height + m_config.window_blocks, m_highest_populated_height);
-    for (int h = m_tip_height + 1; h <= end_h; ++h) {
+    const PeerState& removed_peer = it->second;
+    const int start_h = std::max(m_tip_height + 1, removed_peer.min_owned_height);
+    const int end_h = std::min({m_tip_height + m_config.window_blocks, m_highest_populated_height, removed_peer.max_owned_height});
+    for (int h = start_h; h <= end_h; ++h) {
         Slot& slot = SlotForHeight(h);
         if (slot.height != h) continue;
         if (slot.state == SlotState::IN_FLIGHT || slot.state == SlotState::RECEIVED) {
@@ -483,6 +485,8 @@ void BlockDownloadScheduler::RecordBlockRequested(PeerId id, int height, std::ch
         }
         ++peer.on_wire_blocks;
         peer.on_wire_bytes += bytes;
+        if (height < peer.min_owned_height) peer.min_owned_height = height;
+        if (height > peer.max_owned_height) peer.max_owned_height = height;
         m_global_inflight_bytes += bytes;
         if (hedged) {
             m_total_hedged_bytes += bytes;
@@ -575,6 +579,12 @@ void BlockDownloadScheduler::OnBlockReceived(PeerId id, int height, uint64_t blo
     }
     slot.state = SlotState::RECEIVED;
     slot.received_from = id;
+    if (!stored) {
+        if (auto peer_it = m_peers.find(id); peer_it != m_peers.end()) {
+            if (height < peer_it->second.min_owned_height) peer_it->second.min_owned_height = height;
+            if (height > peer_it->second.max_owned_height) peer_it->second.max_owned_height = height;
+        }
+    }
 
     if (stored) {
         if (m_scan_cache_valid && height < m_scan_cache_first_needed && slot.est_bytes != prev_slot_est) {
@@ -802,6 +812,7 @@ void BlockDownloadScheduler::ComputeDrainRates(double& drain_bps, double& drain_
     }
     max_fast_rtt = std::max(m_config.target_pipeline_time / 2, min_rtt * 2);
 
+    const double est_block = std::max(m_avg_block_bytes, MIN_EST_BLOCK_BYTES);
     for (const auto& [peer_id, p] : m_peers) {
         if (!p.can_serve_blocks || p.draining_for_rotation || p.best_height <= m_tip_height || p.samples == 0) continue;
         const double bps = PeerBandwidthBps(p);
@@ -810,7 +821,14 @@ void BlockDownloadScheduler::ComputeDrainRates(double& drain_bps, double& drain_
             if (p.samples >= 2 && bps > best_established_bps) best_established_bps = bps;
         }
         sum_bps += bps;
-        sum_blocks_ps += 1'000'000.0 / static_cast<double>(std::max<int64_t>(p.ewma_delivery_time.count(), 1));
+        // Floor per-block delivery time at 200us (5,000 blocks/s per peer) and bound by
+        // bandwidth / est_block so a single coalesced 1us TCP recv cannot inflate
+        // sum_blocks_ps to 1,000,000+ blocks/s and push healthy peers past the window.
+        double peer_blocks_ps = 1'000'000.0 / static_cast<double>(std::max<int64_t>(p.ewma_delivery_time.count(), 200));
+        if (m_avg_block_bytes >= 64.0 * 1024.0) {
+            peer_blocks_ps = std::min(peer_blocks_ps, bps / est_block);
+        }
+        sum_blocks_ps += peer_blocks_ps;
     }
 
     // Prefer peers with >= 2 samples when anchoring best_peer_bps so a single coalesced
@@ -914,6 +932,7 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
     const double hedge_bps = (m_connect_bps > 0.0) ? m_connect_bps : drain_bps;
     const double hedge_blocks_ps = (m_connect_blocks_ps > 0.0) ? m_connect_blocks_ps : drain_blocks_ps;
     const auto single_est_eta = is_fast_tier ? SingleBlockEta(peer, est_block) : std::chrono::microseconds{0};
+    auto cur_peer_eta = (!is_fast_tier && known_fast_peers > 0) ? BatchBlockEta(peer, 1, est_block) : std::chrono::microseconds{0};
     bool can_hedge_behind_frontier = m_config.enable_hedging && is_fast_tier && !global_inflight_full && !peer_pipeline_full;
 
     auto can_add_more = [&]() {
@@ -1149,6 +1168,11 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
             }
 
             if ((global_inflight_full || peer_pipeline_full) && is_frontier) break;
+            if (can_hedge_behind_frontier && first_inflight_height != -1 && h - first_inflight_height >= 64) {
+                // Limit behind-frontier hedge scanning to 64 blocks past the frontier so fast
+                // peers jump via the non-NEEDED prefix cache in O(1) even on tiny-block eras.
+                can_hedge_behind_frontier = false;
+            }
             ahead_bytes += slot_bytes;
             if (building_scan_cache && !scan_cache_seen_needed) {
                 cache_first_needed = h + 1;
@@ -1186,11 +1210,66 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
         if (is_fast_tier || known_fast_peers == 0) {
             eligible = true;
         } else {
-            const auto eta = BatchBlockEta(peer, 1, slot_bytes);
+            const auto eta = (slot_bytes == est_block) ? cur_peer_eta : BatchBlockEta(peer, 1, slot_bytes);
             if (static_cast<double>(eta.count()) <= m_config.placement_safety * static_cast<double>(t_need.count())) {
                 eligible = true;
             } else {
                 fallback_tail_probe_height = h;
+                // O(1) placement jump: since ahead_bytes and blocks_ahead grow monotonically
+                // across NEEDED slots, jump directly to the earliest height where t_need can
+                // reach eta / placement_safety instead of scanning up to 131k NEEDED slots.
+                if (m_config.placement_safety > 0.0 && (drain_bps > 0.0 || drain_blocks_ps > 0.0)) {
+                    const double target_s = static_cast<double>(eta.count()) / (m_config.placement_safety * 1'000'000.0);
+                    int64_t h_by_blocks = static_cast<int64_t>(window_end) + 1;
+                    if (drain_blocks_ps > 0.0) {
+                        const double needed_blocks = std::ceil(target_s * drain_blocks_ps);
+                        if (needed_blocks < static_cast<double>(m_config.window_blocks + 2)) {
+                            h_by_blocks = static_cast<int64_t>(m_tip_height) + 1 + static_cast<int64_t>(needed_blocks);
+                        }
+                    }
+                    int64_t h_by_bytes = static_cast<int64_t>(window_end) + 1;
+                    if (drain_bps > 0.0 && est_block > 0) {
+                        const double target_bytes = target_s * drain_bps;
+                        if (target_bytes <= static_cast<double>(ahead_bytes)) {
+                            h_by_bytes = h;
+                        } else {
+                            const double extra_slots = std::ceil((target_bytes - static_cast<double>(ahead_bytes)) / static_cast<double>(est_block));
+                            if (extra_slots < static_cast<double>(m_config.window_blocks + 2)) {
+                                h_by_bytes = static_cast<int64_t>(h) + static_cast<int64_t>(extra_slots);
+                            }
+                        }
+                    }
+                    const int64_t jump_h = std::min(h_by_blocks, h_by_bytes);
+                    int64_t effective_limit = window_end;
+                    if (m_config.max_ahead_bytes > 0) {
+                        const uint64_t rem_bytes = (m_config.max_ahead_bytes > ahead_bytes) ? (m_config.max_ahead_bytes - ahead_bytes) : 0;
+                        const int64_t rem_slots = static_cast<int64_t>((rem_bytes + est_block - 1) / est_block);
+                        if (rem_slots <= 0) {
+                            effective_limit = h;
+                        } else {
+                            effective_limit = std::min<int64_t>(effective_limit, static_cast<int64_t>(h) + rem_slots - 1);
+                        }
+                    }
+                    if (jump_h > effective_limit) {
+                        // Peer's ETA exceeds the entire remaining window; find a safe tail-probe
+                        // slot near effective_limit in O(1) and exit the loop.
+                        for (int tail_h = static_cast<int>(effective_limit); tail_h > h; --tail_h) {
+                            if (tail_h < peer.min_available_height) break;
+                            const Slot* ts = FindSlot(tail_h);
+                            if (ts && ts->state != SlotState::NEEDED) continue;
+                            if (is_stored_on_disk && is_stored_on_disk(tail_h)) continue;
+                            if (peer_cannot_serve && peer_cannot_serve(tail_h)) continue;
+                            fallback_tail_probe_height = tail_h;
+                            break;
+                        }
+                        break;
+                    }
+                    if (jump_h > static_cast<int64_t>(h) + 1) {
+                        ahead_bytes += static_cast<uint64_t>(jump_h - h) * est_block;
+                        h = static_cast<int>(jump_h) - 1;
+                        continue;
+                    }
+                }
             }
         }
 
@@ -1198,6 +1277,9 @@ BlockDownloadScheduler::SelectionResult BlockDownloadScheduler::SelectBlocksForP
             RecordBlockRequested(id, h, now, static_cast<uint32_t>(std::min<uint64_t>(slot_bytes, std::numeric_limits<uint32_t>::max())), /*hedged=*/false);
             result.heights.push_back(h);
             ++selected_blocks;
+            if (!is_fast_tier && known_fast_peers > 0) {
+                cur_peer_eta = BatchBlockEta(peer, 1, est_block);
+            }
             if (building_scan_cache && h == cache_first_needed) {
                 if (cache_first_inflight_h == -1) {
                     cache_first_inflight_h = h;

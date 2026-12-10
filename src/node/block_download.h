@@ -234,6 +234,8 @@ private:
         uint64_t bytes_delivered{0};
         int on_wire_blocks{0};
         uint64_t on_wire_bytes{0};
+        int min_owned_height{std::numeric_limits<int>::max()};
+        int max_owned_height{0};
         std::chrono::microseconds active_since{0};
         bool delivery_from_request{false};
         std::chrono::microseconds last_delivery_at{0};
