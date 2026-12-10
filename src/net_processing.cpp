@@ -489,6 +489,9 @@ struct CNodeState {
     bool fSyncStarted{false};
     //! Since when we're stalling block download progress (in microseconds), or 0.
     std::chrono::microseconds m_stalling_since{0us};
+    //! Rolling count of recent Stall started events during IBD (evicts trickling-staller temp helpers).
+    int m_recent_stall_count{0};
+    std::chrono::microseconds m_recent_stall_window_start{0us};
     std::list<QueuedBlock> vBlocksInFlight;
     //! When the first entry in vBlocksInFlight started downloading. Don't care when vBlocksInFlight is empty.
     std::chrono::microseconds m_downloading_since{0us};
@@ -7488,14 +7491,14 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         }
 
         if (!state.fSyncStarted && CanServeBlocks(peer) && !m_chainman.m_blockman.LoadingBlocks()) {
-            // During low-work initial headers PRESYNC, race up to 24 preferred outbound peers
-            // concurrently so an ultra-low-RTT peer finishes PRESYNC quickly instead of stalling
-            // behind higher-RTT first peers before ParallelHeadersRedownload takes over. Once
-            // MinimumChainWork is met and parallel redownload is complete, immediately send
-            // initial getheaders to all preferred outbound peers so the remaining tail to tip
-            // finishes via the fastest peer and all helpers populate pindexBestKnownBlock
-            // without stalling behind a single slow sync peer.
-            static constexpr int MAX_INITIAL_PRESYNC_PEERS{24};
+            // During low-work initial headers PRESYNC, race up to 6 preferred outbound peers
+            // concurrently so an ultra-low-RTT peer finishes PRESYNC quickly without saturating
+            // single-threaded message-handler PoW validation before ParallelHeadersRedownload
+            // takes over. Once MinimumChainWork is met and parallel redownload is complete,
+            // immediately send initial getheaders to all preferred outbound peers so the
+            // remaining tail to tip finishes via the fastest peer and all helpers populate
+            // pindexBestKnownBlock without stalling behind a single slow sync peer.
+            static constexpr int MAX_INITIAL_PRESYNC_PEERS{6};
             const bool allow_presync_race{
                 !m_parallel_headers_redownload &&
                 m_chainman.m_best_header->nChainWork < m_chainman.MinimumChainWork() &&
@@ -7987,9 +7990,27 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                 // attempt, and for the blocks still with the receive pool, which have not reached it yet.
                 if (WITH_LOCK(m_block_tasks_mutex, return !m_block_tasks.empty()) || m_chainman.AnyHandOffPending()) {
                     // Decided on a later pass.
-                } else if (State(staller)->m_stalling_since == 0us) {
-                    State(staller)->m_stalling_since = current_time;
+                } else if (CNodeState* staller_state{State(staller)}; staller_state && staller_state->m_stalling_since == 0us) {
+                    staller_state->m_stalling_since = current_time;
                     m_block_download_scheduler.SetPeerStalling(staller, true);
+                    if (request_in_ibd) {
+                        m_block_download_scheduler.SetPeerPausedUntil(staller, current_time + 5s);
+                        if (staller_state->m_recent_stall_window_start == 0us || current_time > staller_state->m_recent_stall_window_start + 15s) {
+                            staller_state->m_recent_stall_window_start = current_time;
+                            staller_state->m_recent_stall_count = 1;
+                        } else {
+                            ++staller_state->m_recent_stall_count;
+                        }
+                        if (staller_state->m_recent_stall_count >= 3) {
+                            m_connman.ForNode(staller, [staller](CNode* pnode) {
+                                if (pnode->IsTempIBDHelperConn() && !pnode->fDisconnect) {
+                                    LogDebug(BCLog::NET, "Disconnecting repeatedly stalling temporary IBD helper peer=%d\n", staller);
+                                    pnode->fDisconnect = true;
+                                }
+                                return true;
+                            });
+                        }
+                    }
                     LogDebug(BCLog::NET, "Stall started peer=%d\n", staller);
                 }
             }
