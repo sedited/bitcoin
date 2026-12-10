@@ -2980,16 +2980,18 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         bool anchor = false;
         bool fFeeler = false;
         bool temp_ibd_helper = false;
-        static constexpr int MAX_CONCURRENT_IBD_DIALS{64};
+        static constexpr int MAX_CONCURRENT_IBD_DIALS{128};
+        static constexpr int IBD_DIAL_OVERSUBSCRIBE{3};
+        int temp_ibd_needed{0};
         int temp_ibd_batch_limit{0};
         std::optional<Network> preferred_net;
 
         // Determine what type of connection to open. Opening
         // BLOCK_RELAY connections to addresses from anchors.dat gets the highest
-        // priority. Once at least two permanent full-relay peers are connected,
-        // fill temporary IBD block-relay helpers in full parallel batches while
-        // interleaving any remaining permanent full-relay and block-relay slots
-        // so neither helper ramp nor permanent peer diversity blocks the other.
+        // priority. Once at least one permanent full-relay peer is connected,
+        // fill temporary IBD block-relay helpers in 3x-oversubscribed parallel
+        // batches (stopping early as soon as needed slots connect) while
+        // interleaving any remaining permanent full-relay and block-relay slots.
 
         // Only consume anchors while the network is active; otherwise they would be
         // popped and then dropped by OpenNetworkConnection(), losing them for the
@@ -2997,25 +2999,28 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         const bool have_anchors{fNetworkActive && WITH_LOCK(m_anchors_mutex, return !m_anchors.empty())};
         const int ibd_helper_target{m_ibd_block_relay_target.load(std::memory_order_relaxed)};
         const bool need_permanent{nOutboundFullRelay < m_max_outbound_full_relay || nOutboundBlockRelay < m_max_outbound_block_relay};
-        const bool can_dial_ibd_helpers{nOutboundFullRelay >= 2 && nOutboundIBDHelper < ibd_helper_target};
+        const bool can_dial_ibd_helpers{nOutboundFullRelay >= 1 && nOutboundIBDHelper < ibd_helper_target};
         if (have_anchors && (nOutboundBlockRelay < m_max_outbound_block_relay)) {
             conn_type = ConnectionType::BLOCK_RELAY;
             anchor = true;
         } else if (can_dial_ibd_helpers && (dial_helper_turn || !need_permanent)) {
             conn_type = ConnectionType::BLOCK_RELAY;
             temp_ibd_helper = true;
-            temp_ibd_batch_limit = std::min(ibd_helper_target - nOutboundIBDHelper, MAX_CONCURRENT_IBD_DIALS);
+            temp_ibd_needed = ibd_helper_target - nOutboundIBDHelper;
+            temp_ibd_batch_limit = std::min(temp_ibd_needed * IBD_DIAL_OVERSUBSCRIBE, MAX_CONCURRENT_IBD_DIALS);
             dial_helper_turn = !need_permanent;
         } else if (nOutboundFullRelay < m_max_outbound_full_relay) {
             // OUTBOUND_FULL_RELAY
             dial_helper_turn = true;
+            if (ibd_helper_target > 0 && nOutboundFullRelay < 2) fast_refill_ibd = true;
         } else if (nOutboundBlockRelay < m_max_outbound_block_relay) {
             conn_type = ConnectionType::BLOCK_RELAY;
             dial_helper_turn = true;
         } else if (nOutboundIBDHelper < ibd_helper_target) {
             conn_type = ConnectionType::BLOCK_RELAY;
             temp_ibd_helper = true;
-            temp_ibd_batch_limit = std::min(ibd_helper_target - nOutboundIBDHelper, MAX_CONCURRENT_IBD_DIALS);
+            temp_ibd_needed = ibd_helper_target - nOutboundIBDHelper;
+            temp_ibd_batch_limit = std::min(temp_ibd_needed * IBD_DIAL_OVERSUBSCRIBE, MAX_CONCURRENT_IBD_DIALS);
         } else if (GetTryNewOutboundPeer()) {
             // OUTBOUND_FULL_RELAY
         } else if (now > next_extra_block_relay && m_start_extra_block_relay_peers) {
@@ -3147,8 +3152,9 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
                 continue;
             }
 
-            // only consider very recently tried nodes after 30 failed attempts
-            if (current_time - addr_last_try < 10min && nTries < 30) {
+            // only consider very recently tried nodes after enough failed attempts
+            const int recent_try_limit{temp_ibd_helper ? std::max(30, max_tries / 2) : 30};
+            if (current_time - addr_last_try < 10min && nTries < recent_try_limit) {
                 continue;
             }
 
@@ -3161,8 +3167,9 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
                 continue;
             }
 
-            // Do not connect to bad ports, unless 50 invalid addresses have been selected already.
-            if (nTries < 50 && (addr.IsIPv4() || addr.IsIPv6()) && IsBadPort(addr.GetPort())) {
+            // Do not connect to bad ports, unless enough invalid addresses have been selected already.
+            const int bad_port_limit{temp_ibd_helper ? std::max(50, (max_tries * 3) / 4) : 50};
+            if (nTries < bad_port_limit && (addr.IsIPv4() || addr.IsIPv6()) && IsBadPort(addr.GetPort())) {
                 continue;
             }
 
@@ -3200,26 +3207,27 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         }
 
         if (temp_ibd_helper) {
-            if (!ibd_batch_addrs.empty()) {
+            if (!ibd_batch_addrs.empty() && temp_ibd_needed > 0) {
                 const bool count_failures{(existing_ipv46_netgroup_count + outbound_privacy_network_peers) >= std::min(m_max_automatic_connections - 1, 2)};
                 std::vector<TempIBDDialCandidate> candidates;
                 candidates.reserve(ibd_batch_addrs.size());
                 for (const CAddress& addr : ibd_batch_addrs) {
-                    CountingSemaphoreGrant<> ibd_grant(*semIBDHelpers, /*fTry=*/true);
-                    if (!ibd_grant) break;
                     const bool use_v2transport(addr.nServices & GetLocalServices() & NODE_P2P_V2);
+                    // Leave grant empty so DialTempIBDHelpersBatch acquires semIBDHelpers lazily on
+                    // connect, letting us oversubscribe 3x and stop as soon as the fastest needed
+                    // peers complete TCP handshake.
                     candidates.push_back(TempIBDDialCandidate{
                         .addr = addr,
-                        .grant = std::move(ibd_grant),
+                        .grant = {},
                         .use_v2transport = use_v2transport,
                         .count_failure = count_failures,
                     });
                 }
                 if (!candidates.empty()) {
                     grant.Release();
-                    const auto helper_timeout{std::min(std::chrono::milliseconds{nConnectTimeout}, std::chrono::milliseconds{2500})};
-                    const size_t connected{DialTempIBDHelpersBatch(candidates, helper_timeout)};
-                    if (connected > 0 && nOutboundIBDHelper + static_cast<int>(connected) < ibd_helper_target) {
+                    const auto helper_timeout{std::min(std::chrono::milliseconds{nConnectTimeout}, std::chrono::milliseconds{1200})};
+                    const size_t connected{DialTempIBDHelpersBatch(candidates, helper_timeout, static_cast<size_t>(temp_ibd_needed))};
+                    if (nOutboundIBDHelper + static_cast<int>(connected) < ibd_helper_target) {
                         fast_refill_ibd = true;
                     }
                 }
@@ -3432,12 +3440,13 @@ void CConnman::AttachOutboundNode(CNode* pnode, CountingSemaphoreGrant<>&& grant
 }
 
 size_t CConnman::DialTempIBDHelpersBatch(std::vector<TempIBDDialCandidate>& candidates,
-                                         std::chrono::milliseconds timeout)
+                                         std::chrono::milliseconds timeout,
+                                         size_t max_to_connect)
 {
     AssertLockNotHeld(m_nodes_mutex);
     AssertLockNotHeld(m_unused_i2p_sessions_mutex);
 
-    if (candidates.empty() || m_interrupt_net->interrupted() || !fNetworkActive) {
+    if (candidates.empty() || max_to_connect == 0 || m_interrupt_net->interrupted() || !fNetworkActive) {
         return 0;
     }
 
@@ -3453,8 +3462,14 @@ size_t CConnman::DialTempIBDHelpersBatch(std::vector<TempIBDDialCandidate>& cand
     size_t connected_count{0};
 
     auto finish_connected = [&](std::unique_ptr<Sock> sock, TempIBDDialCandidate& cand) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex) {
-        if (m_interrupt_net->interrupted() || !fNetworkActive || AlreadyConnectedToAddress(cand.addr)) {
+        if (connected_count >= max_to_connect || m_interrupt_net->interrupted() || !fNetworkActive || AlreadyConnectedToAddress(cand.addr)) {
             return;
+        }
+        CountingSemaphoreGrant<> grant_to_use{std::move(cand.grant)};
+        if (!grant_to_use) {
+            if (!semIBDHelpers) return;
+            grant_to_use = CountingSemaphoreGrant<>(*semIBDHelpers, /*fTry=*/true);
+            if (!grant_to_use) return;
         }
         if (CNode* pnode = CreateOutboundNode(std::move(sock),
                                               cand.addr,
@@ -3465,14 +3480,15 @@ size_t CConnman::DialTempIBDHelpersBatch(std::vector<TempIBDDialCandidate>& cand
                                               /*proxy_override=*/std::nullopt,
                                               /*i2p_transient_session=*/nullptr,
                                               /*temp_ibd_helper=*/true)) {
-            AttachOutboundNode(pnode, std::move(cand.grant));
+            AttachOutboundNode(pnode, std::move(grant_to_use));
             ++connected_count;
         }
     };
 
     for (auto& cand : candidates) {
-        if (m_interrupt_net->interrupted() || !fNetworkActive) break;
-        if (!cand.grant || !cand.addr.IsValid() || IsLocal(cand.addr)) continue;
+        if (connected_count >= max_to_connect || m_interrupt_net->interrupted() || !fNetworkActive) break;
+        if (!cand.addr.IsValid() || IsLocal(cand.addr)) continue;
+        if (!cand.grant && !semIBDHelpers) continue;
         if (m_banman && (m_banman->IsDiscouraged(cand.addr) || m_banman->IsBanned(cand.addr))) continue;
         if (AlreadyConnectedToAddress(cand.addr) || seen_addrs.contains(cand.addr)) continue;
         seen_addrs.insert(cand.addr);
@@ -3530,7 +3546,7 @@ size_t CConnman::DialTempIBDHelpersBatch(std::vector<TempIBDDialCandidate>& cand
         }
     }
 
-    while (!pending.empty() && !m_interrupt_net->interrupted() && fNetworkActive) {
+    while (!pending.empty() && connected_count < max_to_connect && !m_interrupt_net->interrupted() && fNetworkActive) {
         const auto now{SteadyClock::now()};
         SteadyClock::time_point earliest_deadline{SteadyClock::time_point::max()};
         for (auto it = pending.begin(); it != pending.end();) {
@@ -3591,16 +3607,23 @@ size_t CConnman::DialTempIBDHelpersBatch(std::vector<TempIBDDialCandidate>& cand
                 continue;
             }
             finish_connected(std::move(dial.sock), dial.candidate);
+            if (connected_count >= max_to_connect) break;
         }
     }
 
     pending.clear();
 
     for (auto& cand : fallback_candidates) {
-        if (m_interrupt_net->interrupted() || !fNetworkActive) break;
+        if (connected_count >= max_to_connect || m_interrupt_net->interrupted() || !fNetworkActive) break;
+        CountingSemaphoreGrant<> grant_to_use{std::move(cand.grant)};
+        if (!grant_to_use) {
+            if (!semIBDHelpers) break;
+            grant_to_use = CountingSemaphoreGrant<>(*semIBDHelpers, /*fTry=*/true);
+            if (!grant_to_use) break;
+        }
         if (OpenNetworkConnection(/*addrConnect=*/cand.addr,
                                   /*fCountFailure=*/cand.count_failure,
-                                  /*grant_outbound=*/std::move(cand.grant),
+                                  /*grant_outbound=*/std::move(grant_to_use),
                                   /*pszDest=*/nullptr,
                                   /*conn_type=*/ConnectionType::BLOCK_RELAY,
                                   /*use_v2transport=*/cand.use_v2transport,

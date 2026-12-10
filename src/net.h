@@ -77,7 +77,7 @@ inline constexpr int MAX_ADDNODE_CONNECTIONS = 8;
 /** Maximum number of block-relay-only outgoing connections */
 inline constexpr int MAX_BLOCK_RELAY_ONLY_CONNECTIONS = 2;
 /** Maximum number of temporary block-relay-only helper connections opened during IBD */
-inline constexpr int MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS = 64;
+inline constexpr int MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS = 80;
 /** Maximum number of feeler connections */
 inline constexpr int MAX_FEELER_CONNECTIONS = 1;
 /** Maximum number of private broadcast connections */
@@ -1663,7 +1663,8 @@ private:
      * Returns the number of newly attached helper nodes.
      */
     size_t DialTempIBDHelpersBatch(std::vector<TempIBDDialCandidate>& candidates,
-                                   std::chrono::milliseconds timeout)
+                                   std::chrono::milliseconds timeout,
+                                   size_t max_to_connect = std::numeric_limits<size_t>::max())
         EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex, !m_unused_i2p_sessions_mutex);
 
     void AddWhitelistPermissionFlags(NetPermissionFlags& flags, std::optional<CNetAddr> addr, const std::vector<NetWhitelistPermissions>& ranges) const;
