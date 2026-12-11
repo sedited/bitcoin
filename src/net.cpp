@@ -413,15 +413,15 @@ int DefaultMaxIBDBlockRelayHelpers(std::optional<uint64_t> total_ram_bytes, std:
     if (!total_ram_bytes) return MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS;
     if constexpr (sizeof(size_t) < 8) return 16;
     // Scale temporary IBD helper pool proportionally to both effective RAM (1 helper per
-    // 192 MiB -> 32 at 8 GB, 64 at 12-16 GB, 128 at 32 GB, 256 at 64 GB, 384 at 96+ GB)
-    // and effective cores (8 helpers per core -> 32 on 4c, 64 on 8c, 128 on 16c, 384 on 48+c),
-    // preventing hundreds of concurrent P2P receive buffers and socket allocations from
-    // starving OS page cache on 8-16 GB laptops while preserving 384 helpers on 10G servers.
+    // 96 MiB -> 85 at 8 GB, 128 at 12 GB, 170 at 16 GB, 341 at 32 GB, 384 at 48+ GB)
+    // and effective cores (16 helpers per core -> 64 on 4c, 128 on 8c, 256 on 16c, 384 on 24+c),
+    // preventing 384 concurrent P2P receive buffers from OOMing 8-16 GB laptops while keeping
+    // rich fast-peer diversity (zero stalls) and preserving 384 helpers on 10G servers.
     const int cores{std::max(1, num_cores.value_or(GetNumCores()))};
-    const uint64_t ram_helpers{*total_ram_bytes / 192_MiB};
-    const uint64_t core_helpers{static_cast<uint64_t>(cores) * 8};
+    const uint64_t ram_helpers{*total_ram_bytes / 96_MiB};
+    const uint64_t core_helpers{static_cast<uint64_t>(cores) * 16};
     const uint64_t target{std::min(ram_helpers, core_helpers)};
-    return static_cast<int>(std::clamp<uint64_t>(target, 16, static_cast<uint64_t>(MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS)));
+    return static_cast<int>(std::clamp<uint64_t>(target, 32, static_cast<uint64_t>(MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS)));
 }
 
 CNode* CConnman::ConnectNode(CAddress addrConnect,
@@ -3014,7 +3014,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         // next activation and for the dump at shutdown.
         const bool have_anchors{fNetworkActive && WITH_LOCK(m_anchors_mutex, return !m_anchors.empty())};
         const int ibd_helper_target{m_ibd_block_relay_target.load(std::memory_order_relaxed)};
-        const int max_concurrent_ibd_dials{std::clamp(ibd_helper_target, 16, MAX_CONCURRENT_IBD_DIALS)};
+        const int max_concurrent_ibd_dials{std::clamp(ibd_helper_target * 2, 32, MAX_CONCURRENT_IBD_DIALS)};
         const bool need_permanent{nOutboundFullRelay < m_max_outbound_full_relay || nOutboundBlockRelay < m_max_outbound_block_relay};
         const bool can_dial_ibd_helpers{nOutboundFullRelay >= 1 && nOutboundIBDHelper < ibd_helper_target};
         if (have_anchors && (nOutboundBlockRelay < m_max_outbound_block_relay)) {

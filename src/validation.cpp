@@ -5756,9 +5756,12 @@ bool Chainstate::ActivateBestChain(BlockValidationState& state, std::shared_ptr<
                         LogDebug(BCLog::BENCH, "  - Using cached block\n");
                     } else if (from_cache) {
                         // Received and checked earlier, before its parent could be connected.
+                        ++m_chainman.m_block_cache_hits;
                         block = std::move(from_cache);
                         staged->staged_bytes = std::max(staged->staged_bytes, block_bytes);
                         LogDebug(BCLog::BENCH, "  - Using block from the cache");
+                    } else if (m_chainman.m_block_cache.Budget() > 0) {
+                        ++m_chainman.m_block_cache_misses;
                     }
                     if (!stage_lock_main) {
                         stage_lock_main.emplace(::cs_main, "cs_main", __FILE__, __LINE__);
@@ -9222,6 +9225,10 @@ ChainstateManager::~ChainstateManager()
     if (m_window_blocks > 0) {
         LogInfo("Connect window: %u blocks validated on the connect pool (%u wide), %u conflicts, %u blocks retried alone",
                 m_window_blocks.load(), connect_window, m_window_conflicts.load(), m_window_retries.load());
+    }
+    if (const uint64_t hits{m_block_cache_hits.load()}, misses{m_block_cache_misses.load()}; hits + misses > 0) {
+        LogInfo("Block cache: %u hits, %u misses (%.1f%% hit rate)",
+                hits, misses, (100.0 * static_cast<double>(hits)) / static_cast<double>(hits + misses));
     }
     LOCK(::cs_main);
     // The effects still queued end here, while the chainstates exist: a write-out run's effect and its

@@ -1267,7 +1267,20 @@ void BlockManager::FinishUndoFile(const FlatFilePos& undo_end)
     // Reported, not propagated: the undo data is written, the file may be left untrimmed. Remembered by the
     // latch (SyncFailed()), not in the set of unsynced files, which is not touched here: no later sync of
     // the file may stand in for this one.
-    if (!SyncFile(m_undo_file_seq, undo_end, /*finalize=*/true)) LogWarning("Failed to flush undo file %05i", undo_end.nFile);
+    if (!SyncFile(m_undo_file_seq, undo_end, /*finalize=*/true)) {
+        LogWarning("Failed to flush undo file %05i", undo_end.nFile);
+        return;
+    }
+    // Every block in blk<nFile>.dat has now been connected and its undo persisted.
+    // On memory-constrained hosts (< 64 GiB), advise the kernel to drop the completed
+    // block file (and the preceding file, whose async writeback has settled) from page
+    // cache so 600+ GiB of write-once block data do not evict hot LevelDB SSTables.
+    if (const auto total_ram{TryGetTotalRam()}; total_ram && *total_ram < 64_GiB) {
+        m_block_file_seq.EvictFromPageCache(undo_end.nFile);
+        if (undo_end.nFile > 0) {
+            m_block_file_seq.EvictFromPageCache(undo_end.nFile - 1);
+        }
+    }
 }
 
 void BlockManager::OnUndoWritten(CBlockIndex& block, const FlatFilePos& pos)
@@ -1736,7 +1749,7 @@ BlockManager::~BlockManager()
 
 int BlockManager::DefaultBlockIOThreads()
 {
-    return std::clamp(GetNumCores() / 2, 4, BLOCK_IO_THREADS);
+    return BLOCK_IO_THREADS;
 }
 
 BlockManager::BlockManager(const util::SignalInterrupt& interrupt, Options opts)

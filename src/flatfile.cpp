@@ -5,13 +5,19 @@
 
 #include <flatfile.h>
 
+#include <common/system.h>
 #include <tinyformat.h>
+#include <util/byte_units.h>
 #include <util/fs_helpers.h>
 #include <util/log.h>
 #include <util/overflow.h>
 
 #include <cerrno>
 #include <stdexcept>
+
+#ifdef __linux__
+#include <fcntl.h>
+#endif
 
 FlatFileSeq::FlatFileSeq(fs::path dir, const char* prefix, uint64_t chunk_size)
   : m_dir(std::move(dir)),
@@ -111,6 +117,13 @@ bool FlatFileSeq::Flush(const FlatFilePos& pos, bool finalize) const
         }
         return false;
     }
+#ifdef __linux__
+    if (finalize) {
+        if (const auto total_ram{TryGetTotalRam()}; total_ram && *total_ram < 64_GiB) {
+            (void)::posix_fadvise(fileno(file), 0, 0, POSIX_FADV_DONTNEED);
+        }
+    }
+#endif
     DirectoryCommit(m_dir);
 
     if (fclose(file) != 0) {
@@ -134,4 +147,22 @@ bool FlatFileSeq::Truncate(const FlatFilePos& pos) const
         return false;
     }
     return truncated;
+}
+
+void FlatFileSeq::EvictFromPageCache(int file_num) const
+{
+#ifdef __linux__
+    if (file_num < 0) return;
+    FILE* file = Open(FlatFilePos(file_num, 0), /*read_only=*/true);
+    if (!file) return;
+    const int fd{fileno(file)};
+    if (fd >= 0) {
+        // Kick off non-blocking writeback of any remaining dirty pages, then drop clean pages.
+        (void)::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+    (void)fclose(file);
+#else
+    (void)file_num;
+#endif
 }

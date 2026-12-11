@@ -2649,8 +2649,7 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman,
     // block deserialization and disk writes do not saturate a fixed 5-thread pool.
     int recv_threads{0};
     if (!m_opts.blocks_on_message_handler && m_chainman.m_connect_pool->WorkersCount() >= 2) {
-        const int workers{static_cast<int>(m_chainman.m_connect_pool->WorkersCount())};
-        recv_threads = std::clamp<int>(workers / 4, std::min<int>(RECEIVE_THREADS, workers), 24);
+        recv_threads = std::clamp<int>(static_cast<int>(m_chainman.m_connect_pool->WorkersCount()) / 4, RECEIVE_THREADS, 24);
         m_receive_pool->Start(recv_threads);
     }
     if (m_opts.total_ram_bytes) {
@@ -4911,15 +4910,9 @@ void PeerManagerImpl::EndBlockTask(NodeId id, const uint256& hash)
 size_t PeerManagerImpl::ReceiveTasksByteLimit() const
 {
     // Bound queued IBD receive-pool block messages to half the explicit BlockCache
-    // budget (floor 16 MiB), and on RAM-bounded systems also cap to headroom / 32
-    // (floor 32 MiB) so raw receive tasks do not starve OS page cache alongside
-    // BlockCache on 8-16 GB laptops while 32+ GB servers retain the full 512 MiB cap.
-    size_t budget{std::max<size_t>(m_chainman.m_block_cache.Budget() / 2, 16_MiB)};
-    if (m_opts.total_ram_bytes) {
-        const uint64_t headroom{(*m_opts.total_ram_bytes > m_opts.dbcache_bytes) ? (*m_opts.total_ram_bytes - m_opts.dbcache_bytes) : 0};
-        const size_t ram_cap{static_cast<size_t>(std::max<uint64_t>(32_MiB, headroom / 32))};
-        budget = std::min(budget, ram_cap);
-    }
+    // budget (floor 16 MiB) so 10G/100G hosts scale with -blockcache while 32-bit
+    // platforms retain a 128 MiB virtual-address-space cap.
+    const size_t budget{std::max<size_t>(m_chainman.m_block_cache.Budget() / 2, 16_MiB)};
     if constexpr (sizeof(size_t) < 8) {
         return std::min<size_t>(budget, 128_MiB);
     }
@@ -7056,7 +7049,7 @@ void PeerManagerImpl::RotateSlowIBDHelpersLocked()
 
     const int helper_target{m_connman.GetIBDBlockRelayTarget()};
     const bool allow_slow_rotation{helper_target <= 0 || temp_helpers.size() >= static_cast<size_t>((helper_target * 7) / 8)};
-    const size_t max_rotations{static_cast<size_t>(std::clamp(helper_target / 12, 4, 24))};
+    const size_t max_rotations{static_cast<size_t>(std::clamp(helper_target / 8, 8, 24))};
     for (const node::PeerId slow_id : m_block_download_scheduler.SelectSlowTempPeersToRotate(temp_helpers, current_us, max_rotations, allow_slow_rotation)) {
         // SelectSlowTempPeersToRotate() drains busy helpers before returning them
         // (or allows disconnect once the drain grace period expires on a wedged peer).

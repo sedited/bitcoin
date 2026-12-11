@@ -60,17 +60,18 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(
             cfg.max_ahead_bytes = cache_based_ahead;
         }
         // Size the download window primarily by total bytes (max_ahead_bytes) rather than a
-        // small fixed block count. High-RAM / >= 1 GiB lookahead nodes allocate a generous
-        // ring ceiling (up to 131,072 slots = max_ahead_bytes / 64 KiB) so tiny early-chain
-        // blocks (215 B - 20 KiB) can pipeline across peers without artificial block-count
-        // stalls, while max_ahead_bytes automatically tightens the active window once
-        // 1.5-2.2 MiB blocks arrive. Smaller caches keep a compact ring ceiling.
+        // small fixed block count. High-RAM / fast-pipeline nodes allocate a generous ring
+        // ceiling (16,384..131,072 slots) so tiny early-chain blocks (215 B - 20 KiB) can
+        // pipeline across 64-384 peers without artificial block-count stalls, while
+        // max_ahead_bytes automatically tightens the active window once 1.5-2.2 MiB blocks
+        // arrive. Smaller caches keep a compact ring ceiling.
         const bool fast_pipeline{block_cache_bytes >= 512_MiB || (total_ram_bytes && cfg.max_ahead_bytes >= 1_GiB)};
         const uint64_t target_blocks{fast_pipeline
             ? (cfg.max_ahead_bytes / (64 * 1024))
             : (cfg.max_ahead_bytes / (256 * 1024))};
+        const uint64_t min_window_blocks{fast_pipeline ? uint64_t{16384} : uint64_t{1024}};
         const uint64_t max_window_blocks{fast_pipeline ? uint64_t{131072} : uint64_t{16384}};
-        cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, 1024, max_window_blocks));
+        cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, min_window_blocks, max_window_blocks));
         if (fast_pipeline) {
             // Shorter per-peer FIFO queue (1.0s instead of 1.5s) keeps high-speed peers
             // 10-50x RTT pipeline-saturated while making frontier hedges trigger and land
@@ -81,8 +82,8 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(
 
     const uint64_t cache_ref{block_cache_bytes == 0 ? uint64_t{64_MiB} : static_cast<uint64_t>(block_cache_bytes)};
     // Scale global in-flight bytes from BlockCache budget without a fixed ceiling on servers,
-    // while bounding it to at most half the lookahead cushion when host RAM is known so
-    // burst arrivals cannot swamp a 1-3 GiB laptop cushion.
+    // while bounding it relative to the lookahead cushion when host RAM is known so
+    // burst arrivals cannot swamp a compact laptop cushion.
     uint64_t inflight{std::max<uint64_t>(
         32_MiB,
         (!pruned && block_cache_bytes >= 1024_MiB)
@@ -91,7 +92,7 @@ BlockDownloadConfig BlockDownloadConfig::ForNode(
     if (total_ram_bytes) {
         const uint64_t ram_inflight_cap{pruned
             ? std::max<uint64_t>(128_MiB, headroom / 8)
-            : std::max<uint64_t>(128_MiB, cfg.max_ahead_bytes / 2)};
+            : std::max<uint64_t>(256_MiB, (cfg.max_ahead_bytes * 3) / 4)};
         inflight = std::min(inflight, ram_inflight_cap);
     }
     cfg.max_global_inflight_bytes = std::max<uint64_t>(32_MiB, inflight);
@@ -760,13 +761,7 @@ int BlockDownloadScheduler::ComputePeerBlockBudget(PeerId id) const
         // peer cannot hoard 400+ blocks before stalling, while a lone LAN peer keeps the
         // full max_peer_inflight_blocks ceiling.
         if (m_cached_active_download_peers > 1) {
-            // Scale the multi-peer large-block cap with the lookahead cushion (32..128) so
-            // a single peer cannot lock >5% of a 1-2 GiB laptop cushion before stalling,
-            // while high-RAM servers (>= 4 GiB cushion) retain the full 128-block ceiling.
-            const int cushion_cap{(m_config.max_ahead_bytes > 0)
-                ? static_cast<int>(std::clamp<uint64_t>(m_config.max_ahead_bytes / 32_MiB, 32, 128))
-                : 128};
-            max_blocks = std::min(max_blocks, cushion_cap);
+            max_blocks = std::min(max_blocks, 128);
         }
     } else if (m_cached_active_download_peers > 1) {
         // Also bound tiny-block multi-peer queues to 256 blocks so a peer that stalls

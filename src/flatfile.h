@@ -93,6 +93,13 @@ public:
      * @return true on success, false on failure.
      */
     bool Truncate(const FlatFilePos& pos) const;
+
+    /**
+     * Advise the OS to drop a finished flat file's clean pages from page cache
+     * (Linux only, no-op elsewhere) so write-once blk/rev files do not evict hot
+     * chainstate SSTables on memory-constrained hosts.
+     */
+    void EvictFromPageCache(int file_num) const;
 };
 
 #endif // BITCOIN_FLATFILE_H

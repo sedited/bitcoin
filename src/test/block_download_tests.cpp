@@ -78,27 +78,27 @@ BOOST_AUTO_TEST_CASE(config_for_node_ram_tiers)
     // 8 GB laptop (-dbcache=2048, headroom=6 GiB) even with explicit -blockcache=1024
     const auto lap8 = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false, 8_GiB, 2_GiB);
     BOOST_CHECK_EQUAL(lap8.max_ahead_bytes, 1536_MiB);
-    BOOST_CHECK_EQUAL(lap8.max_global_inflight_bytes, 768_MiB);
+    BOOST_CHECK_EQUAL(lap8.max_global_inflight_bytes, 1152_MiB);
     BOOST_CHECK_EQUAL(lap8.window_blocks, 24576);
     BOOST_CHECK_EQUAL(lap8.target_pipeline_time.count(), std::chrono::microseconds{1000ms}.count());
 
     // 12 GB cgroup (simulating 16 GB laptop with 4 GB OS/apps, -dbcache=4096, headroom=8 GiB)
     const auto lap12 = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false, 12_GiB, 4_GiB);
     BOOST_CHECK_EQUAL(lap12.max_ahead_bytes, 2048_MiB);
-    BOOST_CHECK_EQUAL(lap12.max_global_inflight_bytes, 1024_MiB);
+    BOOST_CHECK_EQUAL(lap12.max_global_inflight_bytes, 1536_MiB);
     BOOST_CHECK_EQUAL(lap12.window_blocks, 32768);
 
     // 16 GB bare laptop (-dbcache=4096, headroom=12 GiB)
     const auto lap16 = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false, 16_GiB, 4_GiB);
     BOOST_CHECK_EQUAL(lap16.max_ahead_bytes, 3072_MiB);
-    BOOST_CHECK_EQUAL(lap16.max_global_inflight_bytes, 1536_MiB);
+    BOOST_CHECK_EQUAL(lap16.max_global_inflight_bytes, 2304_MiB);
     BOOST_CHECK_EQUAL(lap16.window_blocks, 49152);
 
     // 32 GB workstation (-dbcache=12000 MiB, headroom ~20.3 GiB)
     const auto ws32 = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false, 32_GiB, 12000_MiB);
     BOOST_CHECK_GT(ws32.max_ahead_bytes, 5_GiB);
     BOOST_CHECK_LT(ws32.max_ahead_bytes, 7_GiB);
-    BOOST_CHECK_EQUAL(ws32.max_global_inflight_bytes, ws32.max_ahead_bytes / 2);
+    BOOST_CHECK_EQUAL(ws32.max_global_inflight_bytes, (ws32.max_ahead_bytes * 3) / 4);
 
     // 125 GB server (-dbcache=35000 MiB, headroom ~90.8 GiB): preserves full 32 GiB lookahead & 6 GiB inflight
     const auto srv125 = BlockDownloadConfig::ForNode(1024_MiB, /*pruned=*/false, 125_GiB, 35000_MiB);

@@ -1867,14 +1867,14 @@ BOOST_AUTO_TEST_CASE(default_ibd_block_relay_helpers_scaling)
 {
     BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(std::nullopt, 8), MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS);
     if constexpr (sizeof(size_t) >= 8) {
-        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(8_GiB, 4), 32);
-        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(12_GiB, 8), 64);
-        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(16_GiB, 8), 64);
-        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(32_GiB, 16), 128);
-        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(64_GiB, 32), 256);
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(8_GiB, 4), 64);
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(12_GiB, 8), 128);
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(16_GiB, 8), 128);
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(32_GiB, 16), 256);
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(64_GiB, 32), MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS);
         BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(125_GiB, 96), MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS);
-        // Floor at 16 on tiny hosts
-        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(2_GiB, 1), 16);
+        // Floor at 32 on tiny hosts
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(2_GiB, 1), 32);
     } else {
         BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(64_GiB, 32), 16);
     }

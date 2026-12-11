@@ -1530,6 +1530,8 @@ private:
     //! a coin a lower block spent, a create over a coin) and the blocks that failed in the window or were
     //! taken back, and were connected again alone. Written by the connector thread, read at shutdown.
     std::atomic<uint64_t> m_window_blocks{0};
+    std::atomic<uint64_t> m_block_cache_hits{0};
+    std::atomic<uint64_t> m_block_cache_misses{0};
     //! Steps that have not ended (ConnectStep::steps): while one runs, every block it publishes checks for
     //! pruning, and a block accepted meanwhile leaves that check to it (FinishAcceptBlock()).
     std::atomic<int> m_steps_running{0};

@@ -66,24 +66,12 @@ void SetupEnvironment()
 {
 #ifdef HAVE_MALLOPT_ARENA_MAX
     // glibc-specific: On 32-bit systems set the number of arenas to 1.
-    // By default, since glibc 2.10, the C library will create up to eight heap
-    // arenas per core on 64-bit hosts, which can bloat RSS by several GiB across
-    // many worker/I/O threads on memory-constrained systems (e.g. 8-32 GiB laptops
-    // or cgroup-limited containers). Cap arenas proportionally when RAM < 64 GiB
-    // unless the user explicitly set MALLOC_ARENA_MAX.
+    // By default, since glibc 2.10, the C library will create up to two heap
+    // arenas per core. This is known to cause excessive virtual address space
+    // usage in our usage. Work around it by setting the maximum number of
+    // arenas to 1.
     if (sizeof(void*) == 4) {
         mallopt(M_ARENA_MAX, 1);
-    } else if (std::getenv("MALLOC_ARENA_MAX") == nullptr) {
-        if (const auto total_ram{TryGetTotalRam()}; total_ram && *total_ram < 64_GiB) {
-            const int cores{std::max(1, GetNumCores())};
-            int arena_cap{std::clamp(cores / 2, 8, 16)};
-            if (*total_ram <= 16_GiB) {
-                arena_cap = std::clamp(cores / 2, 2, 4);
-            } else if (*total_ram <= 32_GiB) {
-                arena_cap = std::clamp(cores / 2, 4, 8);
-            }
-            mallopt(M_ARENA_MAX, arena_cap);
-        }
     }
 #endif
 
