@@ -84,7 +84,7 @@ public:
      * @param[in] finalize True if no more data will be written to this file.
      * @return true on success, false on failure.
      */
-    bool Flush(const FlatFilePos& pos, bool finalize = false) const;
+    bool Flush(const FlatFilePos& pos, bool finalize = false, bool evict_page_cache = false) const;
 
     /**
      * Truncate off a file's pre-allocated bytes, without committing it to disk.

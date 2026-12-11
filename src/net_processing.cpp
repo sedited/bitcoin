@@ -676,7 +676,7 @@ private:
     void EvictExtraOutboundPeers(NodeClock::time_point now) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** Evaluate and rotate slow or silent temporary IBD block-relay helpers */
-    void RotateSlowIBDHelpers() EXCLUSIVE_LOCKS_REQUIRED(!cs_main);
+    void RotateSlowIBDHelpers();
     void RotateSlowIBDHelpersLocked() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** Retrieve unbroadcast transactions from the mempool and reattempt sending to peers */
@@ -7021,6 +7021,7 @@ void PeerManagerImpl::EvictExtraOutboundPeers(NodeClock::time_point now)
 
 void PeerManagerImpl::RotateSlowIBDHelpers()
 {
+    AssertLockNotHeld(::cs_main);
     if (!m_chainman.IsInitialBlockDownload()) return;
     LOCK(cs_main);
     RotateSlowIBDHelpersLocked();

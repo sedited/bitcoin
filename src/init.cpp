@@ -1448,13 +1448,15 @@ static ChainstateLoadResult InitAndLoadChainstate(
         .signals = node.validation_signals.get(),
     };
     Assert(ApplyArgsManOptions(args, chainman_opts)); // no error can happen, already checked in AppInitParameterInteraction
+    const auto total_ram{TryGetTotalRam()};
     if (!args.GetArg<int64_t>("-blockcache")) {
-        chainman_opts.block_cache_bytes = node::DefaultBlockCacheBytes(cache_sizes.coins, TryGetTotalRam(), node::CalculateDbCacheBytes(args));
+        chainman_opts.block_cache_bytes = node::DefaultBlockCacheBytes(cache_sizes.coins, total_ram, node::CalculateDbCacheBytes(args));
     }
     LogInfo("Using %.1f MiB for the block cache", chainman_opts.block_cache_bytes / double(1_MiB));
 
     BlockManager::Options blockman_opts{
         .chainparams = chainman_opts.chainparams,
+        .evict_completed_files = total_ram && *total_ram < 64_GiB,
         .blocks_dir = args.GetBlocksDirPath(),
         .notifications = chainman_opts.notifications,
         .block_tree_db_params = DBParams{

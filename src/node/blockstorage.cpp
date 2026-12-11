@@ -6,7 +6,6 @@
 
 #include <arith_uint256.h>
 #include <chain.h>
-#include <common/system.h>
 #include <consensus/params.h>
 #include <consensus/validation.h>
 #include <crypto/common.h>
@@ -669,7 +668,7 @@ static void AssertFileWorkOffMain()
 
 bool BlockManager::SyncFile(const FlatFileSeq& seq, const FlatFilePos& end, bool finalize)
 {
-    if (seq.Flush(end, finalize)) return true;
+    if (seq.Flush(end, finalize, m_opts.evict_completed_files)) return true;
     m_sync_failed = true;
     m_opts.notifications.flushError(&seq == &m_block_file_seq ? _("Flushing block file to disk failed. This is likely the result of an I/O error.") : _("Flushing undo file to disk failed. This is likely the result of an I/O error."));
     return false;
@@ -1275,7 +1274,7 @@ void BlockManager::FinishUndoFile(const FlatFilePos& undo_end)
     // On memory-constrained hosts (< 64 GiB), advise the kernel to drop the completed
     // block file (and the preceding file, whose async writeback has settled) from page
     // cache so 600+ GiB of write-once block data do not evict hot LevelDB SSTables.
-    if (const auto total_ram{TryGetTotalRam()}; total_ram && *total_ram < 64_GiB) {
+    if (m_opts.evict_completed_files) {
         m_block_file_seq.EvictFromPageCache(undo_end.nFile);
         if (undo_end.nFile > 0) {
             m_block_file_seq.EvictFromPageCache(undo_end.nFile - 1);

@@ -5,9 +5,7 @@
 
 #include <flatfile.h>
 
-#include <common/system.h>
 #include <tinyformat.h>
-#include <util/byte_units.h>
 #include <util/fs_helpers.h>
 #include <util/log.h>
 #include <util/overflow.h>
@@ -96,7 +94,7 @@ uint64_t FlatFileSeq::Allocate(const FlatFilePos& pos, uint64_t add_size, bool& 
     return 0;
 }
 
-bool FlatFileSeq::Flush(const FlatFilePos& pos, bool finalize) const
+bool FlatFileSeq::Flush(const FlatFilePos& pos, bool finalize, bool evict_page_cache) const
 {
     FILE* file = Open(FlatFilePos(pos.nFile, 0)); // Avoid fseek to nPos
     if (!file) {
@@ -118,11 +116,11 @@ bool FlatFileSeq::Flush(const FlatFilePos& pos, bool finalize) const
         return false;
     }
 #ifdef __linux__
-    if (finalize) {
-        if (const auto total_ram{TryGetTotalRam()}; total_ram && *total_ram < 64_GiB) {
-            (void)::posix_fadvise(fileno(file), 0, 0, POSIX_FADV_DONTNEED);
-        }
+    if (finalize && evict_page_cache) {
+        (void)::posix_fadvise(fileno(file), 0, 0, POSIX_FADV_DONTNEED);
     }
+#else
+    (void)evict_page_cache;
 #endif
     DirectoryCommit(m_dir);
 
