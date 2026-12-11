@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 class ArgsManager;
 
@@ -19,6 +20,13 @@ inline constexpr uint64_t DBCACHE_WARNING_RESERVED_RAM{2_GiB};
 
 namespace node {
 uint64_t GetDefaultDBCache();
+uint64_t CalculateDbCacheBytes(const ArgsManager& args);
+/**
+ * Default connect-side block cache budget when `-blockcache` is not explicitly set.
+ * Scales smoothly with available RAM headroom (`total_ram - dbcache`) up to 1 GiB
+ * on high-RAM hosts while staying bounded by `coins_cache_bytes` (floor 32 MiB).
+ */
+size_t DefaultBlockCacheBytes(uint64_t coins_cache_bytes, std::optional<uint64_t> total_ram_bytes, uint64_t total_dbcache_bytes);
 struct IndexCacheSizes {
     uint64_t tx_index{0};
     uint64_t filter_index{0};

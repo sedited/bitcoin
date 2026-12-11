@@ -521,9 +521,10 @@ static void CheckReorgTargetMoves(TestChain100Setup& setup, bool descendant)
 
     // The block I/O threads held: the reads queue behind these tasks. The latches are shared, as a task may still
     // be inside one when this thread is done with it.
-    const auto started{std::make_shared<std::latch>(node::BlockManager::BLOCK_IO_THREADS)};
+    const int io_threads{chainman.m_blockman.BlockIOThreadsCount()};
+    const auto started{std::make_shared<std::latch>(io_threads)};
     const auto release{std::make_shared<std::latch>(1)};
-    for (int i{0}; i < node::BlockManager::BLOCK_IO_THREADS; ++i) {
+    for (int i{0}; i < io_threads; ++i) {
         chainman.m_blockman.RunBlockIO([started, release]() noexcept {
             started->count_down();
             release->wait();

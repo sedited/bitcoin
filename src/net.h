@@ -112,6 +112,13 @@ inline constexpr size_t DEFAULT_MAXSENDBUFFER    = 8 * 1000;
 /** Default per-connection receive flood buffer for outbound peers, scaled continuously with host RAM and outbound slot count. */
 size_t DefaultOutboundReceiveBufferSize(std::optional<uint64_t> total_ram_bytes, size_t max_outbound_slots);
 
+/**
+ * Default maximum number of temporary block-relay-only helper connections opened during IBD,
+ * scaled to effective host RAM and CPU cores so 8-16 GB laptops stay comfortably within memory
+ * headroom while high-RAM/many-core servers scale up to MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS.
+ */
+int DefaultMaxIBDBlockRelayHelpers(std::optional<uint64_t> total_ram_bytes, std::optional<int> num_cores = std::nullopt);
+
 inline constexpr bool DEFAULT_V2_TRANSPORT{true};
 
 struct AddedNodeParams {
@@ -1117,6 +1124,7 @@ public:
         unsigned int nReceiveFloodSize = 0;
         size_t nOutboundReceiveFloodSize = 0;
         std::optional<uint64_t> m_total_ram_bytes;
+        std::optional<int> m_num_cores;
         uint64_t nMaxOutboundLimit = 0;
         int64_t m_peer_connect_timeout = DEFAULT_PEER_CONNECT_TIMEOUT;
         std::vector<std::string> vSeedNodes;
@@ -1147,7 +1155,10 @@ public:
         m_max_outbound_block_relay = std::min(MAX_BLOCK_RELAY_ONLY_CONNECTIONS, m_max_automatic_connections - m_max_outbound_full_relay);
         m_max_automatic_outbound = m_max_outbound_full_relay + m_max_outbound_block_relay + m_max_feeler;
         m_max_inbound = std::max(0, m_max_automatic_connections - m_max_automatic_outbound);
-        m_max_ibd_block_relay = std::min(MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS, m_max_inbound);
+        const int adaptive_ibd_helpers{DefaultMaxIBDBlockRelayHelpers(
+            connOptions.m_total_ram_bytes,
+            connOptions.m_num_cores)};
+        m_max_ibd_block_relay = std::min(adaptive_ibd_helpers, m_max_inbound);
         m_max_inbound_full_relay = std::max(0, static_cast<int>(connOptions.m_full_relay_inbound_percent / 100.0 * m_max_inbound));
         m_use_addrman_outgoing = connOptions.m_use_addrman_outgoing;
         m_client_interface = connOptions.uiInterface;

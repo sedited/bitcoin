@@ -408,6 +408,22 @@ size_t DefaultOutboundReceiveBufferSize(std::optional<uint64_t> total_ram_bytes,
     return static_cast<size_t>(std::max<uint64_t>(per_peer, BASE));
 }
 
+int DefaultMaxIBDBlockRelayHelpers(std::optional<uint64_t> total_ram_bytes, std::optional<int> num_cores)
+{
+    if (!total_ram_bytes) return MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS;
+    if constexpr (sizeof(size_t) < 8) return 16;
+    // Scale temporary IBD helper pool proportionally to both effective RAM (1 helper per
+    // 192 MiB -> 32 at 8 GB, 64 at 12-16 GB, 128 at 32 GB, 256 at 64 GB, 384 at 96+ GB)
+    // and effective cores (8 helpers per core -> 32 on 4c, 64 on 8c, 128 on 16c, 384 on 48+c),
+    // preventing hundreds of concurrent P2P receive buffers and socket allocations from
+    // starving OS page cache on 8-16 GB laptops while preserving 384 helpers on 10G servers.
+    const int cores{std::max(1, num_cores.value_or(GetNumCores()))};
+    const uint64_t ram_helpers{*total_ram_bytes / 192_MiB};
+    const uint64_t core_helpers{static_cast<uint64_t>(cores) * 8};
+    const uint64_t target{std::min(ram_helpers, core_helpers)};
+    return static_cast<int>(std::clamp<uint64_t>(target, 16, static_cast<uint64_t>(MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS)));
+}
+
 CNode* CConnman::ConnectNode(CAddress addrConnect,
                              const char* pszDest,
                              bool fCountFailure,
@@ -2998,6 +3014,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         // next activation and for the dump at shutdown.
         const bool have_anchors{fNetworkActive && WITH_LOCK(m_anchors_mutex, return !m_anchors.empty())};
         const int ibd_helper_target{m_ibd_block_relay_target.load(std::memory_order_relaxed)};
+        const int max_concurrent_ibd_dials{std::clamp(ibd_helper_target, 16, MAX_CONCURRENT_IBD_DIALS)};
         const bool need_permanent{nOutboundFullRelay < m_max_outbound_full_relay || nOutboundBlockRelay < m_max_outbound_block_relay};
         const bool can_dial_ibd_helpers{nOutboundFullRelay >= 1 && nOutboundIBDHelper < ibd_helper_target};
         if (have_anchors && (nOutboundBlockRelay < m_max_outbound_block_relay)) {
@@ -3007,7 +3024,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
             conn_type = ConnectionType::BLOCK_RELAY;
             temp_ibd_helper = true;
             temp_ibd_needed = ibd_helper_target - nOutboundIBDHelper;
-            temp_ibd_batch_limit = std::min(temp_ibd_needed * IBD_DIAL_OVERSUBSCRIBE, MAX_CONCURRENT_IBD_DIALS);
+            temp_ibd_batch_limit = std::min(temp_ibd_needed * IBD_DIAL_OVERSUBSCRIBE, max_concurrent_ibd_dials);
             dial_helper_turn = !need_permanent;
         } else if (nOutboundFullRelay < m_max_outbound_full_relay) {
             // OUTBOUND_FULL_RELAY
@@ -3020,7 +3037,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
             conn_type = ConnectionType::BLOCK_RELAY;
             temp_ibd_helper = true;
             temp_ibd_needed = ibd_helper_target - nOutboundIBDHelper;
-            temp_ibd_batch_limit = std::min(temp_ibd_needed * IBD_DIAL_OVERSUBSCRIBE, MAX_CONCURRENT_IBD_DIALS);
+            temp_ibd_batch_limit = std::min(temp_ibd_needed * IBD_DIAL_OVERSUBSCRIBE, max_concurrent_ibd_dials);
         } else if (GetTryNewOutboundPeer()) {
             // OUTBOUND_FULL_RELAY
         } else if (now > next_extra_block_relay && m_start_extra_block_relay_peers) {
@@ -4158,6 +4175,8 @@ bool CConnman::Start(CScheduler& scheduler, const Options& connOptions)
     // spawning idle shards past outbound IBD connection concurrency.
     const size_t outbound_slots{static_cast<size_t>(std::max(1, m_max_outbound_full_relay + m_max_outbound_block_relay + m_max_ibd_block_relay))};
     const size_t num_io_shards{std::clamp<size_t>(std::min<size_t>(64, static_cast<size_t>(std::max(1, (GetNumCores() * 2) / 3))), 1, outbound_slots)};
+    LogInfo("IBD network config: max_helpers=%d, io_shards=%u, outbound_recv_buf=%u KiB\n",
+            m_max_ibd_block_relay, num_io_shards, m_outbound_recv_flood_size / 1024);
     m_io_shards.clear();
     m_io_shards.reserve(num_io_shards);
     for (size_t i = 0; i < num_io_shards; ++i) {

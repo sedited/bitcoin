@@ -9,6 +9,7 @@
 #include <index/txindex.h>
 #include <index/txospenderindex.h>
 #include <kernel/caches.h>
+#include <kernel/chainstatemanager_opts.h>
 #include <node/interface_ui.h>
 #include <tinyformat.h>
 #include <util/byte_units.h>
@@ -52,6 +53,17 @@ uint64_t CalculateDbCacheBytes(const ArgsManager& args)
         return std::max(MIN_DBCACHE_BYTES, std::min(db_cache_bytes, MAX_DBCACHE_BYTES));
     }
     return GetDefaultDBCache();
+}
+
+size_t DefaultBlockCacheBytes(uint64_t coins_cache_bytes, std::optional<uint64_t> total_ram_bytes, uint64_t total_dbcache_bytes)
+{
+    const size_t base{kernel::DefaultBlockCacheBytes(coins_cache_bytes)};
+    if constexpr (sizeof(size_t) < 8) return base;
+    if (!total_ram_bytes) return base;
+    const uint64_t headroom{(*total_ram_bytes > total_dbcache_bytes) ? (*total_ram_bytes - total_dbcache_bytes) : 0};
+    const uint64_t adaptive{std::clamp<uint64_t>(headroom / 16, DEFAULT_BLOCK_CACHE_BYTES, 1024_MiB)};
+    const uint64_t bounded{std::min(adaptive, coins_cache_bytes)};
+    return static_cast<size_t>(std::max<uint64_t>(bounded, 32_MiB));
 }
 
 CacheSizes CalculateCacheSizes(const ArgsManager& args, size_t n_indexes)

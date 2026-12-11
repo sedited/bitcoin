@@ -126,6 +126,10 @@ public:
         unsigned int tx_send_rate{DEFAULT_TX_SEND_RATE};
         //! Return the running block filter index for a filter type, if enabled.
         std::function<BlockFilterIndex*(BlockFilterType)> get_block_filter_index{[](BlockFilterType) { return nullptr; }};
+        //! Effective total host RAM in bytes (cgroup-aware), used to adapt IBD lookahead & buffers.
+        std::optional<uint64_t> total_ram_bytes{};
+        //! Configured dbcache budget in bytes (coins + coins_db + block_tree_db).
+        uint64_t dbcache_bytes{0};
     };
 
     static std::unique_ptr<PeerManager> make(CConnman& connman, AddrMan& addrman,

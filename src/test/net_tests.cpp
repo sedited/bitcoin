@@ -22,6 +22,7 @@
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
 #include <test/util/validation.h>
+#include <util/byte_units.h>
 #include <util/strencodings.h>
 #include <util/string.h>
 #include <validation.h>
@@ -1859,6 +1860,23 @@ BOOST_AUTO_TEST_CASE(default_outbound_receive_buffer_scaling)
         BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{256} << 30, SLOTS), ((uint64_t{256} << 30) / 32) / SLOTS);
     } else {
         BOOST_CHECK_EQUAL(DefaultOutboundReceiveBufferSize(uint64_t{64} << 30, SLOTS), BASE);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(default_ibd_block_relay_helpers_scaling)
+{
+    BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(std::nullopt, 8), MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS);
+    if constexpr (sizeof(size_t) >= 8) {
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(8_GiB, 4), 32);
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(12_GiB, 8), 64);
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(16_GiB, 8), 64);
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(32_GiB, 16), 128);
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(64_GiB, 32), 256);
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(125_GiB, 96), MAX_IBD_BLOCK_RELAY_HELPER_CONNECTIONS);
+        // Floor at 16 on tiny hosts
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(2_GiB, 1), 16);
+    } else {
+        BOOST_CHECK_EQUAL(DefaultMaxIBDBlockRelayHelpers(64_GiB, 32), 16);
     }
 }
 

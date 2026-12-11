@@ -1448,7 +1448,9 @@ static ChainstateLoadResult InitAndLoadChainstate(
         .signals = node.validation_signals.get(),
     };
     Assert(ApplyArgsManOptions(args, chainman_opts)); // no error can happen, already checked in AppInitParameterInteraction
-    if (!args.GetArg<int64_t>("-blockcache")) chainman_opts.block_cache_bytes = kernel::DefaultBlockCacheBytes(cache_sizes.coins);
+    if (!args.GetArg<int64_t>("-blockcache")) {
+        chainman_opts.block_cache_bytes = node::DefaultBlockCacheBytes(cache_sizes.coins, TryGetTotalRam(), node::CalculateDbCacheBytes(args));
+    }
     LogInfo("Using %.1f MiB for the block cache", chainman_opts.block_cache_bytes / double(1_MiB));
 
     BlockManager::Options blockman_opts{
@@ -2021,6 +2023,8 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     auto& kernel_notifications{*Assert(node.notifications)};
 
     assert(!node.peerman);
+    peerman_opts.total_ram_bytes = TryGetTotalRam();
+    peerman_opts.dbcache_bytes = node::CalculateDbCacheBytes(args);
     node.peerman = PeerManager::make(*node.connman, *node.addrman,
                                      node.banman.get(), chainman,
                                      *node.mempool, *node.warnings,
@@ -2248,10 +2252,10 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     connOptions.m_msgproc = node.peerman.get();
     connOptions.nSendBufferMaxSize = 1000 * args.GetIntArg("-maxsendbuffer", DEFAULT_MAXSENDBUFFER);
     connOptions.nReceiveFloodSize = 1000 * args.GetIntArg("-maxreceivebuffer", DEFAULT_MAXRECEIVEBUFFER);
+    connOptions.m_total_ram_bytes = TryGetTotalRam();
+    connOptions.m_num_cores = GetNumCores();
     if (args.IsArgSet("-maxreceivebuffer")) {
         connOptions.nOutboundReceiveFloodSize = connOptions.nReceiveFloodSize;
-    } else {
-        connOptions.m_total_ram_bytes = TryGetTotalRam();
     }
     for (const std::string& added_node : args.GetArgs("-addnode")) {
         // Such a value is not a valid connection target, but would otherwise be

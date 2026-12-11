@@ -49,8 +49,11 @@ struct BlockDownloadConfig {
     //! Enable or disable speculative hedging.
     bool enable_hedging{true};
 
-    /** Build a RAM- and prune-aware configuration from the node's BlockCache budget. */
-    static BlockDownloadConfig ForNode(size_t block_cache_bytes, bool pruned);
+    /** Build a RAM-, dbcache-, and prune-aware configuration from the node's BlockCache budget. */
+    static BlockDownloadConfig ForNode(size_t block_cache_bytes,
+                                       bool pruned,
+                                       std::optional<uint64_t> total_ram_bytes = std::nullopt,
+                                       uint64_t dbcache_bytes = 0);
 };
 
 /**

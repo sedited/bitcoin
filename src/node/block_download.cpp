@@ -24,50 +24,77 @@ constexpr uint32_t MIN_SILENT_DROPS{4};
 constexpr double SILENT_DROP_EWMA_ALPHA{1.0 / 32.0};
 } // namespace
 
-BlockDownloadConfig BlockDownloadConfig::ForNode(size_t block_cache_bytes, bool pruned)
+BlockDownloadConfig BlockDownloadConfig::ForNode(
+    size_t block_cache_bytes,
+    bool pruned,
+    std::optional<uint64_t> total_ram_bytes,
+    uint64_t dbcache_bytes)
 {
     BlockDownloadConfig cfg;
+    const uint64_t headroom{total_ram_bytes
+        ? ((*total_ram_bytes > dbcache_bytes) ? (*total_ram_bytes - dbcache_bytes) : 0)
+        : 0};
+
     if (pruned) {
         cfg.window_blocks = 1024;
         cfg.max_ahead_bytes = 0; // window_blocks governs prune disk target
     } else {
-        // At 8-10 Gbps (~1.1 GB/s) with 2.5-3.0 MiB peak blocks, 32 GiB of on-disk
-        // NVMe/page-cache lookahead (BlockCache bounds RAM separately) provides ~28s
-        // of wire cushion so brief heavy-block connect slowdowns never stall downloads.
-        cfg.max_ahead_bytes = std::max<uint64_t>(
+        // At 8-10 Gbps (~1.1 GB/s) with 2.5-3.0 MiB peak blocks, up to 32 GiB of on-disk
+        // NVMe/page-cache lookahead (BlockCache bounds RAM separately) provides ~28s of wire
+        // cushion on high-RAM servers. On memory-constrained laptops/containers, bound
+        // lookahead proportionally to available RAM headroom (total_ram - dbcache) so
+        // out-of-order block writes stay hot in Linux page cache without starving LevelDB
+        // SSTables or causing direct memory reclaim thrashing.
+        const uint64_t cache_based_ahead{std::max<uint64_t>(
             256_MiB,
             block_cache_bytes >= 1024_MiB
                 ? static_cast<uint64_t>(block_cache_bytes) * 32
-                : static_cast<uint64_t>(block_cache_bytes) * 4);
+                : static_cast<uint64_t>(block_cache_bytes) * 4)};
+        if (total_ram_bytes) {
+            const uint64_t raw_ram_ahead{(headroom <= 16_GiB)
+                ? (headroom / 4)
+                : (4_GiB + ((headroom - 16_GiB) * 2) / 5)};
+            const uint64_t ram_ahead_cap{std::clamp<uint64_t>(raw_ram_ahead, 256_MiB, 32_GiB)};
+            cfg.max_ahead_bytes = std::max<uint64_t>(256_MiB, std::min(cache_based_ahead, ram_ahead_cap));
+        } else {
+            cfg.max_ahead_bytes = cache_based_ahead;
+        }
         // Size the download window primarily by total bytes (max_ahead_bytes) rather than a
-        // small fixed block count. High-RAM nodes (>= 512 MiB BlockCache) allocate a generous
+        // small fixed block count. High-RAM / >= 1 GiB lookahead nodes allocate a generous
         // ring ceiling (up to 131,072 slots = max_ahead_bytes / 64 KiB) so tiny early-chain
-        // blocks (215 B - 20 KiB) can pipeline across 256+ peers without artificial block-count
-        // stalls, while max_ahead_bytes automatically tightens the active window to ~4k-6k
-        // blocks once 1.5-2.2 MiB blocks arrive. Smaller caches keep a compact ring ceiling.
-        const uint64_t target_blocks{block_cache_bytes >= 512_MiB
+        // blocks (215 B - 20 KiB) can pipeline across peers without artificial block-count
+        // stalls, while max_ahead_bytes automatically tightens the active window once
+        // 1.5-2.2 MiB blocks arrive. Smaller caches keep a compact ring ceiling.
+        const bool fast_pipeline{block_cache_bytes >= 512_MiB || (total_ram_bytes && cfg.max_ahead_bytes >= 1_GiB)};
+        const uint64_t target_blocks{fast_pipeline
             ? (cfg.max_ahead_bytes / (64 * 1024))
             : (cfg.max_ahead_bytes / (256 * 1024))};
-        const uint64_t max_window_blocks{block_cache_bytes >= 512_MiB ? uint64_t{131072} : uint64_t{16384}};
+        const uint64_t max_window_blocks{fast_pipeline ? uint64_t{131072} : uint64_t{16384}};
         cfg.window_blocks = static_cast<int>(std::clamp<uint64_t>(target_blocks, 1024, max_window_blocks));
-        if (block_cache_bytes >= 512_MiB) {
+        if (fast_pipeline) {
             // Shorter per-peer FIFO queue (1.0s instead of 1.5s) keeps high-speed peers
             // 10-50x RTT pipeline-saturated while making frontier hedges trigger and land
-            // faster when a peer stalls.
+            // faster when a peer stalls (especially important on smaller lookahead cushions).
             cfg.target_pipeline_time = std::chrono::milliseconds{1000};
         }
     }
 
     const uint64_t cache_ref{block_cache_bytes == 0 ? uint64_t{64_MiB} : static_cast<uint64_t>(block_cache_bytes)};
-    // Scale global in-flight bytes from BlockCache budget without a fixed ceiling: bytes
-    // in flight consume no RAM until arrival, and Little's Law requires at least
-    // (throughput * target_pipeline_time) bytes in flight across all peers (e.g. ~2-4 GiB
-    // for 10 Gbps+ multi-peer pools). Keep pruned / small-cache budgets tight.
-    cfg.max_global_inflight_bytes = std::max<uint64_t>(
+    // Scale global in-flight bytes from BlockCache budget without a fixed ceiling on servers,
+    // while bounding it to at most half the lookahead cushion when host RAM is known so
+    // burst arrivals cannot swamp a 1-3 GiB laptop cushion.
+    uint64_t inflight{std::max<uint64_t>(
         32_MiB,
         (!pruned && block_cache_bytes >= 1024_MiB)
             ? (cache_ref * 6)
-            : ((!pruned && block_cache_bytes >= 512_MiB) ? (cache_ref * 3) : cache_ref));
+            : ((!pruned && block_cache_bytes >= 512_MiB) ? (cache_ref * 3) : cache_ref))};
+    if (total_ram_bytes) {
+        const uint64_t ram_inflight_cap{pruned
+            ? std::max<uint64_t>(128_MiB, headroom / 8)
+            : std::max<uint64_t>(128_MiB, cfg.max_ahead_bytes / 2)};
+        inflight = std::min(inflight, ram_inflight_cap);
+    }
+    cfg.max_global_inflight_bytes = std::max<uint64_t>(32_MiB, inflight);
     // Size the per-peer byte cap relative to the global in-flight budget (half of global,
     // floor 32 MiB) and the per-peer block cap to 1/8 of the window so no single peer
     // starves a multi-peer pool while high-RAM 10G/100G hosts scale with -blockcache.
@@ -733,7 +760,13 @@ int BlockDownloadScheduler::ComputePeerBlockBudget(PeerId id) const
         // peer cannot hoard 400+ blocks before stalling, while a lone LAN peer keeps the
         // full max_peer_inflight_blocks ceiling.
         if (m_cached_active_download_peers > 1) {
-            max_blocks = std::min(max_blocks, 128);
+            // Scale the multi-peer large-block cap with the lookahead cushion (32..128) so
+            // a single peer cannot lock >5% of a 1-2 GiB laptop cushion before stalling,
+            // while high-RAM servers (>= 4 GiB cushion) retain the full 128-block ceiling.
+            const int cushion_cap{(m_config.max_ahead_bytes > 0)
+                ? static_cast<int>(std::clamp<uint64_t>(m_config.max_ahead_bytes / 32_MiB, 32, 128))
+                : 128};
+            max_blocks = std::min(max_blocks, cushion_cap);
         }
     } else if (m_cached_active_download_peers > 1) {
         // Also bound tiny-block multi-peer queues to 256 blocks so a peer that stalls

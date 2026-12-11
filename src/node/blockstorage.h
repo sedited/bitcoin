@@ -770,8 +770,11 @@ public:
         size_t size{0};
     };
     BlockBytes ReadBlockBytes(const FlatFilePos& pos) const;
-    //! The threads that make the block file I/O for which no order is needed (RunBlockIO()).
+    //! Maximum threads that make the block file I/O for which no order is needed (RunBlockIO()).
     static constexpr int BLOCK_IO_THREADS{12};
+    //! Adaptive block I/O thread count scaled to available cores [4, BLOCK_IO_THREADS].
+    static int DefaultBlockIOThreads();
+    int BlockIOThreadsCount() { return static_cast<int>(m_block_io.WorkersCount()); }
     /**
      * Run `io` on one of the block I/O threads, in no order with anything else. Reading or writing a block's
      * bytes blocks the thread it is made on, so it is given threads that do nothing else: the caller's

@@ -6,6 +6,7 @@
 
 #include <arith_uint256.h>
 #include <chain.h>
+#include <common/system.h>
 #include <consensus/params.h>
 #include <consensus/validation.h>
 #include <crypto/common.h>
@@ -1733,6 +1734,11 @@ BlockManager::~BlockManager()
     m_block_fd_cache.Clear();
 }
 
+int BlockManager::DefaultBlockIOThreads()
+{
+    return std::clamp(GetNumCores() / 2, 4, BLOCK_IO_THREADS);
+}
+
 BlockManager::BlockManager(const util::SignalInterrupt& interrupt, Options opts)
     : m_prune_mode{opts.prune_target > 0},
       m_obfuscation{InitBlocksdirXorKey(opts)},
@@ -1742,7 +1748,7 @@ BlockManager::BlockManager(const util::SignalInterrupt& interrupt, Options opts)
       m_interrupt{interrupt}
 {
     m_effects.Start();
-    m_block_io.Start(BLOCK_IO_THREADS);
+    m_block_io.Start(DefaultBlockIOThreads());
     m_block_tree_db = std::make_unique<BlockTreeDB>(m_opts.block_tree_db_params);
 
     if (m_opts.block_tree_db_params.wipe_data) {
